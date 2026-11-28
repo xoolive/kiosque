@@ -1,6 +1,6 @@
 from functools import lru_cache
 from typing import ClassVar
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 
 from bs4 import BeautifulSoup
 
@@ -69,20 +69,35 @@ class MondeDiplomatique(Website):
 
         e = BeautifulSoup(c.content, features="lxml")
 
-        current = e.find("a", attrs={"id": "entree-numero"}).attrs["href"]
+        current = e.select_one(".menu-dernier-numero a[href], a#entree-numero")
+        if current is None:
+            raise ValueError(
+                "Could not find the latest Monde diplomatique issue"
+            )
+        issue_url = urljoin(self.base_url, str(current["href"]))
 
-        c = client.get(self.base_url + current)
+        c = client.get(issue_url)
         c.raise_for_status()
-
         e = BeautifulSoup(c.content, features="lxml")
 
-        attrs = {"class": "format pdf PDF"}
-        url = (
-            e.find("div", attrs=attrs)
-            .find("a", attrs={"class": "bouton_telecharger"})
-            .attrs["href"]
+        # The redesigned issue page links to a separate format chooser.
+        download = e.select_one('a[href^="/telechargement/"]')
+        if download is not None:
+            download_url = urljoin(issue_url, str(download["href"]))
+            c = client.get(download_url)
+            c.raise_for_status()
+            e = BeautifulSoup(c.content, features="lxml")
+        else:
+            download_url = issue_url
+
+        pdf = e.select_one(
+            'div.format.pdf a[href*="/action/telecharger_ebook/"]'
         )
-        return self.base_url + url
+        if pdf is None:
+            raise ValueError(
+                "Could not find the Monde diplomatique PDF download"
+            )
+        return urljoin(download_url, str(pdf["href"]))
 
     def file_name(self, c) -> str:
         return unquote(
