@@ -1,0 +1,14 @@
+{
+  "name": "kiosque-firefox",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "lint": "web-ext lint --ignore-files 'node_modules/**' 'test/**' 'package*.json' 'README.md' '*.zip'",
+    "package": "zip -j kiosque-firefox.zip manifest.json background.js website-rules.js sites.js extract.js reader.js icon.svg"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "web-ext": "^10.8.0"
+  },
+  "version": "0.3.0"
+}

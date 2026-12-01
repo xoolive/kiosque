@@ -1,0 +1,27 @@
+name: Firefox Extension
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  firefox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extensions/firefox/package-lock.json
+      - uses: astral-sh/setup-uv@v4
+      - name: Check shared website rules
+        run: uv run tools/export_firefox_sites.py --check
+      - run: npm ci
+        working-directory: extensions/firefox
+      - run: npm test
+        working-directory: extensions/firefox
+      - run: npm run lint
+        working-directory: extensions/firefox

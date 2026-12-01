@@ -60,6 +60,18 @@ uv tool install kiosque
 - **Progressive Loading** - Non-blocking, fast performance
 - **Smart Actions** - Context-aware keybindings (e.g., star GitHub repos from Raindrop)
 
+## Firefox Extension
+
+A standalone **Kiosque** extension is available in [extensions/firefox](extensions/firefox/).
+It displays text already present in an article directly in the original page,
+without installing Python, for **Rugbyrama and La Dépêche only**.
+The signed extension is distributed through the separate private
+[xoolive/kiosque-firefox](https://github.com/xoolive/kiosque-firefox) repository,
+not Mozilla's public catalogue. Text must already be delivered by the page.
+
+See the [Firefox installation guide](docs/features/firefox-extension.md).
+Firefox 142+ is required; local temporary installation is supported.
+
 ## Configuration
 
 Create `~/.config/kiosque/kiosque.conf`:

@@ -65,6 +65,8 @@ nav:
       - Configuration: getting-started/configuration.md
   - Features:
       - Article Extraction: features/article-extraction.md
+      - Firefox Extension: features/firefox-extension.md
+      - Firefox Site Audit: features/firefox-site-audit.md
       - Bookmark Management: features/bookmark-management.md
       - TUI Guide: features/tui-guide.md
   - Integrations:
