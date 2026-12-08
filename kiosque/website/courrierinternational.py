@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import re
 from functools import lru_cache
+from pathlib import Path
 from typing import ClassVar
+from urllib.parse import urljoin, urlsplit
 
+import httpx
 from bs4 import BeautifulSoup
 
-from ..core.client import client
+from ..core.client import client, get_with_retry, post_with_retry
 from ..core.website import Website
+from ._courrier_session import (
+    PDF_HOST,
+    cache_path,
+    read_session,
+    sign_in,
+    write_session,
+)
 
 
 class CourrierInternational(Website):
@@ -20,6 +31,9 @@ class CourrierInternational(Website):
     url = socks5://localhost:1080
 
     See TROUBLESHOOTING.md for proxy setup instructions.
+
+    Login and PDF downloads share the configured HTTP client, including its
+    proxy and the cookies returned by the publisher at sign-in.
     """
 
     base_url = "https://www.courrierinternational.com/"
@@ -55,21 +69,143 @@ class CourrierInternational(Website):
             "submit-button": "Je me connecte",
         }
 
+    def login(self) -> httpx.Response | None:
+        if self.connected or self.credentials is None:
+            return None
+
+        # Open the login form first so the shared client retains user_session.
+        form = get_with_retry(self.login_url)
+        form.raise_for_status()
+        # Optional Piano Analytics privacy preference, not an auth token.
+        if self.credentials.get("pa_privacy") == "exempt":
+            client.cookies.set(
+                "pa_privacy",
+                "%22exempt%22",
+                domain="secure.courrierinternational.com",
+            )
+        response = post_with_retry(
+            self.login_url,
+            data=self.login_dict,
+            headers={
+                "Origin": "https://secure.courrierinternational.com",
+                "Referer": self.login_url,
+            },
+            follow_redirects=False,
+        )
+        if response.status_code == 403:
+            raise ValueError(
+                "Courrier international refused Kiosque's sign-in (HTTP 403). "
+                "Sign in to your subscriber account in your browser and choose "
+                "'Télécharger le PDF' from the issue page: "
+                "https://www.courrierinternational.com/magazine"
+            )
+        if not response.is_redirect:
+            response.raise_for_status()
+        # A redirect is normal after a successful sign-in. Only treat it as
+        # success if this response actually issued an authenticated session.
+        if "lmd_a_s" not in response.cookies:
+            raise ValueError(
+                "Courrier international did not issue a subscriber session."
+            )
+        self.connected = True
+        return response
+
     @lru_cache()
-    def latest_issue_url(self):
-        c = client.get(self.base_url)
-        c.raise_for_status()
+    def latest_issue_url(self) -> str:
+        response = client.get(self.base_url)
+        response.raise_for_status()
+        page = BeautifulSoup(response.content, features="lxml")
+        cover = page.select_one("section.hebdo-section a[href]")
+        href = cover.get("href") if cover else None
+        if not isinstance(href, str):
+            raise ValueError(
+                "Courrier international: latest issue cover not found."
+            )
 
-        e = BeautifulSoup(c.content, features="lxml")
-        section = e.find("section", attrs={"class": "hebdo-section"})
-        page_url = section.find("a").attrs["href"]
+        edition = urlsplit(urljoin(self.base_url, href))
+        issue = re.fullmatch(
+            r"/magazine/[0-9]{4}/([0-9]+)-magazine", edition.path
+        )
+        if (
+            edition.scheme != "https"
+            or edition.netloc != "www.courrierinternational.com"
+            or not issue
+        ):
+            raise ValueError(
+                "Courrier international: unexpected weekly issue URL."
+            )
+        return f"https://{PDF_HOST}/archives/h{issue[1]}"
 
-        c = client.get(page_url)
-        c.raise_for_status()
+    @staticmethod
+    def _check_pdf_response(response: httpx.Response) -> None:
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").split(";", 1)[0]
+        if content_type.strip().lower() != "application/pdf":
+            raise ValueError("Courrier international did not return a PDF.")
 
-        e = BeautifulSoup(c.content, features="lxml")
-        magazine = e.find("div", attrs={"class": "magazine-tools"})
-        return magazine.find("a", attrs={"data-icon": "file-pdf"}).attrs["href"]
+    @property
+    def _firefox_pdf(self) -> bool:
+        return (self.credentials or {}).get("pdf_login") == "firefox"
+
+    def _subscriber_pdf(self, *, download: bool) -> httpx.Response:
+        assert self.credentials is not None
+        path = cache_path(self.credentials["username"])
+        url = self.latest_issue_url()
+        cookies = read_session(path)
+        while True:
+            cached = bool(cookies)
+            if not cached:
+                cookies, expiry = sign_in(self.credentials)
+            # Never forward session tokens through redirects or a shared jar.
+            header = "; ".join(
+                f"{key}={value}" for key, value in cookies.items()
+            )
+            with client.stream(
+                "GET", url, headers={"Cookie": header}, follow_redirects=False
+            ) as response:
+                if cached and (
+                    response.status_code in {401, 402, 403}
+                    or response.is_redirect
+                ):
+                    path.unlink(missing_ok=True)
+                    cookies = {}
+                    continue
+                self._check_pdf_response(response)
+                if download and not response.read().startswith(b"%PDF-"):
+                    raise ValueError(
+                        "Courrier international returned an invalid PDF."
+                    )
+                if not cached:
+                    write_session(path, cookies, expiry)
+                return response
+
+    def file_name(self, c: httpx.Response) -> str:
+        if self._firefox_pdf:
+            return Path(c.url.path).name
+        return super().file_name(c)
+
+    def resolve_latest_issue(self) -> str:
+        if self._firefox_pdf:
+            return (
+                Path(self._subscriber_pdf(download=False).url.path)
+                .with_suffix(".pdf")
+                .name
+            )
+        if not self.connected:
+            self.login()
+        url = self.latest_issue_url()
+        with client.stream("GET", url) as response:
+            self._check_pdf_response(response)
+            return Path(url).with_suffix(".pdf").name
+
+    def get_latest_issue(self) -> httpx.Response:
+        if self._firefox_pdf:
+            return self._subscriber_pdf(download=True)
+        response = super().get_latest_issue()
+        self._check_pdf_response(response)
+        if not response.content.startswith(b"%PDF-"):
+            raise ValueError("Courrier international returned an invalid PDF.")
+        return response
 
     def author(self, url: str):
         author = super().author(url)

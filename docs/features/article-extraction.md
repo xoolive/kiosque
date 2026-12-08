@@ -163,7 +163,25 @@ PDFs are saved to the current directory with timestamped filenames (e.g., `nyt-f
 | **Courrier International** | `courrier`            | Full issue | Weekly    | Yes           |
 | **Pour la Science**        | `pls`                 | Full issue | Monthly   | Yes           |
 
-**Note:** Courrier International may be geo-blocked outside France/Europe and require a proxy.
+**Courrier International:** To use Firefox for subscriber sign-in without opening
+a window, install the matching browser (`uv run playwright install firefox`
+from the checkout) and add these options alongside your credentials:
+
+```ini
+[https://www.courrierinternational.com/]
+pdf_login = firefox
+# Enable only if you agree to the publisher's homepage consent dialog:
+accept_consent = yes
+```
+
+Kiosque opens an isolated headless Firefox session only when it needs to sign
+in. It caches the publisher's subscriber cookies in a private, account-specific
+file under the Kiosque cache directory (`courrier/`, file mode `0600`). It does
+not read your regular browser profile or cache the password. Both Firefox and
+the HTTP download honor `[proxy]`. A rejected cached session triggers one fresh
+sign-in; if the publisher refuses that login, the command fails without waiting
+for user input. `kiosque courrier --resolve` checks the latest PDF without saving
+it. Older issues are available in the [magazine archive](https://www.courrierinternational.com/magazine).
 
 Python API:
 
