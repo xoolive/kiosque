@@ -15,10 +15,8 @@ from kiosque.core.config import config_dict
 from kiosque.core.website import Website
 
 # Websites with known broken/outdated login flows
-# NOTE: Geo-blocked sites work with French/EU SOCKS/HTTP proxy configured
 KNOWN_BROKEN_LOGINS = {
-    # Geo-blocked login: Returns 406 on secure.courrierinternational.com
-    # WORKS with French/EU proxy - configure [proxy] in kiosque.conf
+    # The publisher can refuse non-browser sign-in with HTTP 403.
     "https://www.courrierinternational.com/",
     # Geo-blocked: Returns 403 Forbidden (Akamai CDN)
     # WORKS with French/EU proxy - configure [proxy] in kiosque.conf
