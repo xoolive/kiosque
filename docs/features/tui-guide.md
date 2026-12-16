@@ -199,11 +199,15 @@ All formats are normalized to a consistent tag list.
 
 ## Media Previews and Downloads
 
-Press `Space` on a YouTube, ARTE or other yt-dlp-supported bookmark to open
-its format picker. Article and GitHub README previews remain available as before.
+Press `Space` on a YouTube, ARTE or other dedicated video bookmark to open
+its format picker. For X/Twitter and public Bluesky posts, `Space` opens the
+text preview instead, even if the post has a video. For a Bluesky thread, the
+preview includes the author's public self-replies before and after the bookmarked
+post, not replies from other accounts. Article and GitHub README previews remain
+available as before.
 Unsupported article previews show “No preview available” rather than opening the
 media picker. Press `m` on any Raindrop entry to explicitly search for media,
-including videos embedded in article pages or pages without a dedicated yt-dlp
+including videos in social posts, articles or pages without a dedicated yt-dlp
 extractor. Discovery uses the **yt-dlp Python library**, not a command-line wrapper.
 
 Choose a video/version, audio track and any subtitle languages/formats. Labels

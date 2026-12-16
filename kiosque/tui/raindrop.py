@@ -6,6 +6,7 @@ import asyncio
 import re
 import webbrowser
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import pyperclip
 from textual.app import ComposeResult
@@ -162,9 +163,22 @@ url: {self.url}
                 )
                 return
 
-        # Dedicated extractors (YouTube, ARTE, etc.) take priority over article
-        # resolution, which otherwise fetches unknown URLs just to reject them.
-        if await asyncio.to_thread(has_media_extractor, self.url):
+        # A social post URL matches yt-dlp even when the post has no video.
+        # Prefer reading those posts; media discovery is still available via m.
+        parsed = urlsplit(self.url)
+        preview_url = self.url
+        if parsed.hostname in {
+            "x.com",
+            "www.x.com",
+            "twitter.com",
+            "www.twitter.com",
+        } and re.fullmatch(r"/[^/]+/status/\d+/?", parsed.path):
+            preview_url = parsed._replace(netloc="x.com").geturl()
+        elif not (
+            parsed.hostname == "bsky.app"
+            and re.fullmatch(r"/profile/[^/]+/post/[^/]+/?", parsed.path)
+        ) and await asyncio.to_thread(has_media_extractor, self.url):
+            # Dedicated video URLs need no article lookup.
             self.action_media()
             return
 
@@ -172,7 +186,7 @@ url: {self.url}
         # Generic/embedded media discovery is an explicit action (m), not a
         # fallback for every URL. Website resolution may itself perform I/O.
         try:
-            instance = await asyncio.to_thread(Website.instance, self.url)
+            instance = await asyncio.to_thread(Website.instance, preview_url)
         except ValueError:
             self.notify("No preview available", severity="warning")
             return
@@ -185,7 +199,7 @@ url: {self.url}
         try:
             # Run sync full_text in thread pool to avoid blocking
             content_markdown = await asyncio.to_thread(
-                instance.full_text, self.url
+                instance.full_text, preview_url
             )
             modal = MarkdownModalScreen(content_markdown)
             self.app.push_screen(modal)

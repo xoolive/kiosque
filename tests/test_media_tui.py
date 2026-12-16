@@ -430,6 +430,87 @@ def test_space_routes_media_without_article_network_request(
     instance.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x.com/example/status/5678",
+        "https://twitter.com/example/status/5678",
+        "https://bsky.app/profile/example.bsky.social/post/example1",
+    ],
+)
+def test_social_post_space_reads_text_and_m_looks_for_media(
+    service, monkeypatch, url
+):
+    body = "A post with no video."
+    monkeypatch.setattr(
+        "kiosque.website.twitter._fetch",
+        lambda _: {
+            "author": {"name": "Example", "screen_name": "example"},
+            "text": body,
+        },
+    )
+    get_post = MagicMock()
+    get_post.return_value.json.return_value = {
+        "thread": {
+            "post": {
+                "uri": "at://did:plc:example/app.bsky.feed.post/example1",
+                "author": {
+                    "handle": "example.bsky.social",
+                    "did": "did:plc:example",
+                },
+                "record": {"text": body, "createdAt": "2026-01-01T00:00:00Z"},
+            },
+            "replies": [
+                {
+                    "post": {
+                        "uri": "at://did:plc:example/app.bsky.feed.post/example2",
+                        "author": {
+                            "handle": "example.bsky.social",
+                            "did": "did:plc:example",
+                        },
+                        "record": {"text": "The author's next post."},
+                    }
+                }
+            ],
+        }
+    }
+    monkeypatch.setattr("kiosque.website.bluesky.get_with_retry", get_post)
+    discover = AsyncMock(side_effect=ValueError("No video in this post"))
+    monkeypatch.setattr(service, "discover", discover)
+    app = make_app(service)
+
+    async def run():
+        async with app.run_test(size=(120, 45)) as pilot:
+            entry = bookmark(url)
+            await app.query_one(VerticalScroll).mount(entry)
+            entry.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            assert isinstance(app.screen, MarkdownModalScreen)
+            expected = body
+            if "bsky.app" in url:
+                expected += "\n\n---\n\nThe author's next post."
+            assert app.screen.content == expected
+            discover.assert_not_awaited()
+            await pilot.press("space", "m")
+            await pilot.pause()
+            assert isinstance(app.screen, MediaModalScreen)
+            discover.assert_awaited_once_with(url, force=False)
+
+    asyncio.run(run())
+    if "bsky.app" in url:
+        get_post.assert_called_once_with(
+            "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread",
+            params={
+                "uri": "at://example.bsky.social/app.bsky.feed.post/example1",
+                "depth": 4,
+                "parentHeight": 1000,
+            },
+        )
+    else:
+        get_post.assert_not_called()
+
+
 def test_unsupported_preview_does_not_open_media_picker(service, monkeypatch):
     monkeypatch.setattr(
         "kiosque.tui.raindrop.Website.instance",
