@@ -2874,11 +2874,23 @@
 <h3 id="known-issue">Known Issue<a class="headerlink" href="#known-issue" title="Permanent link">&para;</a></h3>
 <p><strong>Link Navigation Error</strong>: Clicking links in preview modals opens them in the browser correctly, but also triggers a <code>FileNotFoundError</code> due to Textual framework trying to navigate to the URL as a local file. This is a Textual bug, not a Kiosque issue. The link still opens correctly - just ignore the error message.</p>
 <h2 id="media-previews-and-downloads">Media Previews and Downloads<a class="headerlink" href="#media-previews-and-downloads" title="Permanent link">&para;</a></h2>
-<p>Press <code>Space</code> on a YouTube, ARTE or other yt-dlp-supported bookmark to open
-its format picker. Article and GitHub README previews remain available as before.
-Unsupported article previews show “No preview available” rather than opening the
+<p>Press <code>Space</code> on a YouTube, ARTE or other dedicated video bookmark to open
+its format picker. For X/Twitter and public Bluesky posts, <code>Space</code> opens the
+text preview instead, even if the post has a video. Bluesky previews include the
+public thread by the same author. X previews include the author's earlier posts
+and any later self-replies visible on the public conversation page. Replies from
+other accounts are excluded. Article and GitHub README previews remain available.
+Ghostty renders attached photos natively via the Kitty graphics protocol. If a
+compatible terminal is not detected, Kiosque offers to open the photo in your
+browser instead.</p>
+<p>Click a web link in a preview to open it in Kiosque or in your
+browser. If Kiosque cannot preview the linked site, use the browser option.
+From a social post in your Raindrop reading list, <strong>Replace this post in reading
+list</strong> changes the existing bookmark to point to the link and keeps its tags and
+collection. Opening a link alone does not change the bookmark.</p>
+<p>Unsupported article previews show “No preview available” rather than opening the
 media picker. Press <code>m</code> on any Raindrop entry to explicitly search for media,
-including videos embedded in article pages or pages without a dedicated yt-dlp
+including videos in social posts, articles or pages without a dedicated yt-dlp
 extractor. Discovery uses the <strong>yt-dlp Python library</strong>, not a command-line wrapper.</p>
 <p>Choose a video/version, audio track and any subtitle languages/formats. Labels
 include the format ID, codecs, quality, language, version notes and file size when
