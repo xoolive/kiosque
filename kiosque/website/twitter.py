@@ -1,15 +1,23 @@
 from __future__ import annotations
 
+import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import ClassVar
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup, SoupStrainer
 
 from ..core.client import get_with_retry
+from ..core.markdown import markdown_link
 from ..core.website import Website
 
 _FX_API = "https://api.fxtwitter.com"
+_MAX_REPLY_CANDIDATES = 16
+_log = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=128)
@@ -66,8 +74,8 @@ def _render_note(article: dict) -> str:
                 caption = edata.get("caption", "")
                 for item in edata.get("mediaItems", []):
                     img_url = media_by_id.get(item.get("mediaId"), "")
-                    if img_url:
-                        parts.append(f"![{caption}]({img_url})")
+                    if image := markdown_link(caption, img_url, image=True):
+                        parts.append(image)
     return "\n\n".join(parts)
 
 
@@ -91,6 +99,91 @@ def _fetch_thread(url: str) -> list[dict]:
     return chain
 
 
+def _visible_post_ids(html: bytes, author: str) -> list[str]:
+    page = BeautifulSoup(html, "lxml", parse_only=SoupStrainer("article"))
+    pattern = re.compile(rf"/{re.escape(author)}/status/(\d+)/?", re.IGNORECASE)
+    ids: dict[str, None] = {}
+    for article in page.find_all("article"):
+        for link in article.find_all("a", href=True):
+            target = urlsplit(str(link["href"]))
+            if target.netloc and target.hostname not in {
+                "x.com",
+                "twitter.com",
+            }:
+                continue
+            match = pattern.fullmatch(target.path)
+            if match and link.find_parent("article") is article:
+                ids[match[1]] = None
+                break
+        if len(ids) >= _MAX_REPLY_CANDIDATES:
+            break
+    return list(ids)
+
+
+def _with_visible_replies(chain: list[dict]) -> list[dict]:
+    """Find later self-replies on X, verifying their parent via FxTwitter."""
+    root = chain[0]
+    if not root.get("id") or not root.get("replies"):
+        return chain
+    author = root["author"]["screen_name"]
+    url = f"https://x.com/{author}/status"
+    known = {tweet["id"]: tweet for tweet in chain}
+    try:
+        response = get_with_retry(f"{url}/{root['id']}", timeout=5.0)
+        response.raise_for_status()
+        ids = _visible_post_ids(response.content, author)
+    except Exception:
+        _log.debug("Could not load X conversation", exc_info=True)
+        return chain
+
+    def fetch(post_id: str) -> dict | None:
+        try:
+            return _fetch(f"{url}/{post_id}")
+        except Exception:
+            _log.debug("Could not load X reply %s", post_id, exc_info=True)
+            return None
+
+    candidates = [post_id for post_id in ids if post_id not in known]
+    if candidates:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for tweet in pool.map(fetch, candidates):
+                if (
+                    tweet
+                    and tweet["author"]["screen_name"].casefold()
+                    == author.casefold()
+                ):
+                    known[tweet["id"]] = tweet
+
+    children: dict[str, list[dict]] = {}
+    for tweet in known.values():
+        parent = tweet.get("replying_to_status")
+        if (
+            isinstance(parent, str)
+            and parent in known
+            and (tweet.get("replying_to") or "").casefold() == author.casefold()
+        ):
+            children.setdefault(parent, []).append(tweet)
+
+    posts: list[dict] = []
+    pending = [root]
+    seen: set[str] = set()
+    while pending:
+        tweet = pending.pop()
+        post_id = tweet["id"]
+        if post_id in seen:
+            continue
+        seen.add(post_id)
+        posts.append(tweet)
+        pending.extend(
+            sorted(
+                children.get(post_id, []),
+                key=lambda reply: int(reply["id"]),
+                reverse=True,
+            )
+        )
+    return posts
+
+
 def _render_thread(tweets: list[dict]) -> str:
     parts = []
     for i, tweet in enumerate(tweets):
@@ -98,7 +191,10 @@ def _render_thread(tweets: list[dict]) -> str:
         if text:
             parts.append(text)
         for photo in tweet.get("media", {}).get("photos", []):
-            parts.append(f"![]({photo['url']})")
+            if image := markdown_link(
+                photo.get("altText") or "Photo", photo["url"], image=True
+            ):
+                parts.append(image)
         for video in tweet.get("media", {}).get("videos", []):
             parts.append(f"[Video]({video.get('url', '')})")
         if i < len(tweets) - 1:
@@ -145,7 +241,7 @@ class Twitter(Website):
         tweet = _fetch(url)
         if tweet.get("article"):
             return _render_note(tweet["article"])
-        return _render_thread(_fetch_thread(url))
+        return _render_thread(_with_visible_replies(_fetch_thread(url)))
 
     def full_text(self, url: str) -> str:
         return f"{self.header(url)}\n{self.content(url)}"

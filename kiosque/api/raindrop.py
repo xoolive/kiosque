@@ -176,6 +176,15 @@ class RaindropAPI:
         response.raise_for_status()
         return response.json()
 
+    async def replace_link_async(self, item_id: int, url: str) -> RaindropItem:
+        """Change the URL in place, preserving collection and tags."""
+        response = await self.async_client.put(
+            f"https://api.raindrop.io/rest/v1/raindrop/{item_id}",
+            json={"link": url, "title": url, "excerpt": "", "pleaseParse": {}},
+        )
+        response.raise_for_status()
+        return RaindropItem.model_validate(response.json()["item"])
+
     async def update_tags_async(
         self, raindrop_id: int, tags: list[str]
     ) -> dict[str, Any]:

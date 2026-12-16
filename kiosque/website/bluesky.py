@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 from urllib.parse import urlsplit
 
 from ..core.client import get_with_retry
+from ..core.markdown import markdown_link
 from ..core.website import Website
 
 _REPLY_DEPTH = 4
@@ -35,6 +36,56 @@ def _get_thread(uri: str, *, parent_height: int = 0) -> dict[str, Any]:
 
 def _is_by(node: dict[str, Any], did: str) -> bool:
     return node.get("post", {}).get("author", {}).get("did") == did
+
+
+def _render_text(record: dict[str, Any]) -> tuple[str, set[str]]:
+    text = record.get("text", "").encode("utf-8")
+    parts: list[str] = []
+    linked: set[str] = set()
+    offset = 0
+    for facet in sorted(
+        record.get("facets", []), key=lambda item: item["index"]["byteStart"]
+    ):
+        start = facet["index"]["byteStart"]
+        end = facet["index"]["byteEnd"]
+        if not (offset <= start < end <= len(text)):
+            continue
+        for feature in facet.get("features", []):
+            if feature.get("$type") != "app.bsky.richtext.facet#link":
+                continue
+            uri = feature["uri"]
+            try:
+                before = text[offset:start].decode()
+                label = text[start:end].decode()
+            except UnicodeDecodeError:
+                break
+            if link := markdown_link(label, uri):
+                parts.extend([before, link])
+                linked.add(uri)
+                offset = end
+                break
+    return "".join([*parts, text[offset:].decode()]).strip(), linked
+
+
+def _render_post(post: dict[str, Any]) -> str:
+    text, linked = _render_text(post["record"])
+    parts = [text]
+    embed = post.get("embed") or {}
+    if embed.get("$type") == "app.bsky.embed.recordWithMedia#view":
+        embed = embed.get("media") or {}
+    if external := embed.get("external"):
+        uri = external.get("uri", "")
+        if uri not in linked:
+            parts.append(markdown_link(external.get("title") or uri, uri))
+    for image in embed.get("images", []):
+        parts.append(
+            markdown_link(
+                image.get("alt") or "Photo",
+                image.get("fullsize") or image.get("thumb") or "",
+                image=True,
+            )
+        )
+    return "\n\n".join(filter(None, parts)) or "*This post has no text.*"
 
 
 @lru_cache(maxsize=128)
@@ -73,8 +124,7 @@ def _fetch(url: str) -> _Preview:
         if uri in seen:
             continue
         seen.add(uri)
-        text = post["record"].get("text", "").strip()
-        posts.append(text or "*This post has no text.*")
+        posts.append(_render_post(post))
 
         replies = node.get("replies") or []
         if not replies and post.get("replyCount", 0) > 0:

@@ -61,3 +61,28 @@ def test_preview_from_middle_reads_only_author_thread(monkeypatch):
         call(root["post"]["uri"], 0),
         call(tail["post"]["uri"], 0),
     ]
+
+
+def test_render_external_links_uses_utf8_offsets_and_avoids_duplicate_card():
+    start = len("🐈 ".encode())
+    url = "https://example.org/article"
+    post = {
+        "record": {
+            "text": "🐈 article… : suite",
+            "facets": [
+                {
+                    "index": {
+                        "byteStart": start,
+                        "byteEnd": start + len("article…".encode()),
+                    },
+                    "features": [
+                        {"$type": "app.bsky.richtext.facet#link", "uri": url}
+                    ],
+                }
+            ],
+        },
+        "embed": {"external": {"title": "Read more", "uri": url}},
+    }
+    assert bluesky._render_post(post) == f"🐈 [article…](<{url}>) : suite"
+    post["record"]["facets"] = []
+    assert bluesky._render_post(post).endswith(f"[Read more](<{url}>)")

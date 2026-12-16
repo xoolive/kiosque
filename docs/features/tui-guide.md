@@ -201,10 +201,20 @@ All formats are normalized to a consistent tag list.
 
 Press `Space` on a YouTube, ARTE or other dedicated video bookmark to open
 its format picker. For X/Twitter and public Bluesky posts, `Space` opens the
-text preview instead, even if the post has a video. For a Bluesky thread, the
-preview includes the author's public self-replies before and after the bookmarked
-post, not replies from other accounts. Article and GitHub README previews remain
-available as before.
+text preview instead, even if the post has a video. Bluesky previews include the
+public thread by the same author. X previews include the author's earlier posts
+and any later self-replies visible on the public conversation page. Replies from
+other accounts are excluded. Article and GitHub README previews remain available.
+Ghostty renders attached photos natively via the Kitty graphics protocol. If a
+compatible terminal is not detected, Kiosque offers to open the photo in your
+browser instead.
+
+Click a web link in a preview to open it in Kiosque or in your
+browser. If Kiosque cannot preview the linked site, use the browser option.
+From a social post in your Raindrop reading list, **Replace this post in reading
+list** changes the existing bookmark to point to the link and keeps its tags and
+collection. Opening a link alone does not change the bookmark.
+
 Unsupported article previews show “No preview available” rather than opening the
 media picker. Press `m` on any Raindrop entry to explicitly search for media,
 including videos in social posts, articles or pages without a dedicated yt-dlp
