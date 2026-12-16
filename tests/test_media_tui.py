@@ -6,18 +6,21 @@ import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from PIL import Image
 from textual.containers import VerticalScroll
 from textual.widgets import (
     Button,
     Footer,
+    Markdown,
     MarkdownViewer,
     Select,
     SelectionList,
     Static,
 )
 
-from kiosque.api.raindrop import RaindropItem
+from kiosque.api.raindrop import RaindropAPI, RaindropItem
 from kiosque.core.config import MediaConfig
 from kiosque.core.media import (
     DownloadCancelled,
@@ -28,6 +31,7 @@ from kiosque.core.media import (
     SubtitleTrack,
 )
 from kiosque.tui.media import MediaDownload, MediaModalScreen
+from kiosque.tui.preview import LinkActions, RemotePhoto
 from kiosque.tui.raindrop import Entry
 from kiosque.tui.tui import Kiosque, MarkdownModalScreen
 
@@ -428,6 +432,218 @@ def test_space_routes_media_without_article_network_request(
 
     asyncio.run(run())
     instance.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://x.com/example/status/5678",
+        "https://twitter.com/example/status/5678",
+        "https://bsky.app/profile/example.bsky.social/post/example1",
+    ],
+)
+def test_social_post_space_reads_text_and_m_looks_for_media(
+    service, monkeypatch, url
+):
+    body = "A post with no video."
+    x_photo = "https://pbs.twimg.com/media/photo.jpg?name=orig"
+    bsky_photo = "https://cdn.bsky.app/img/feed_thumbnail/plain/photo"
+    source = Image.new("RGB", (1244, 262), "red")
+    load_image = AsyncMock(return_value=source)
+
+    class NativeImage(Static):
+        def __init__(self, image, **kwargs):
+            super().__init__("native image", **kwargs)
+            self.image = image
+
+    monkeypatch.setattr("kiosque.tui.preview._load_image", load_image)
+    monkeypatch.setattr("kiosque.tui.preview._native_image", NativeImage)
+    monkeypatch.setattr(
+        "kiosque.website.twitter._fetch",
+        lambda _: {
+            "author": {"name": "Example", "screen_name": "example"},
+            "text": body,
+            "media": {"photos": [{"url": x_photo}]},
+        },
+    )
+    get_post = MagicMock()
+    get_post.return_value.json.return_value = {
+        "thread": {
+            "post": {
+                "uri": "at://did:plc:example/app.bsky.feed.post/example1",
+                "author": {
+                    "handle": "example.bsky.social",
+                    "did": "did:plc:example",
+                },
+                "record": {"text": body, "createdAt": "2026-01-01T00:00:00Z"},
+                "embed": {"images": [{"alt": "Photo", "thumb": bsky_photo}]},
+            },
+            "replies": [
+                {
+                    "post": {
+                        "uri": "at://did:plc:example/app.bsky.feed.post/example2",
+                        "author": {
+                            "handle": "example.bsky.social",
+                            "did": "did:plc:example",
+                        },
+                        "record": {"text": "The author's next post."},
+                    }
+                }
+            ],
+        }
+    }
+    monkeypatch.setattr("kiosque.website.bluesky.get_with_retry", get_post)
+    discover = AsyncMock(side_effect=ValueError("No video in this post"))
+    monkeypatch.setattr(service, "discover", discover)
+    app = make_app(service)
+
+    async def run():
+        async with app.run_test(size=(120, 45)) as pilot:
+            entry = bookmark(url)
+            await app.query_one(VerticalScroll).mount(entry)
+            entry.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            assert isinstance(app.screen, MarkdownModalScreen)
+            photo_url = bsky_photo if "bsky.app" in url else x_photo
+            expected = f"{body}\n\n![Photo](<{photo_url}>)"
+            if "bsky.app" in url:
+                expected += "\n\n---\n\nThe author's next post."
+            assert app.screen.content == expected
+            await app.workers.wait_for_complete()
+            photo = app.screen.query_one(RemotePhoto)
+            assert photo.query_one(NativeImage).image is source
+            load_image.assert_awaited_once_with(photo_url)
+            discover.assert_not_awaited()
+            await pilot.press("space", "m")
+            await pilot.pause()
+            assert isinstance(app.screen, MediaModalScreen)
+            discover.assert_awaited_once_with(url, force=False)
+
+    asyncio.run(run())
+    if "bsky.app" in url:
+        get_post.assert_called_once_with(
+            "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread",
+            params={
+                "uri": "at://example.bsky.social/app.bsky.feed.post/example1",
+                "depth": 4,
+                "parentHeight": 1000,
+            },
+        )
+    else:
+        get_post.assert_not_called()
+
+
+def test_without_native_graphics_photo_can_open_in_browser(
+    service, monkeypatch
+):
+    url = "https://pbs.twimg.com/media/photo.jpg"
+    monkeypatch.setattr("kiosque.tui.preview._native_image", None)
+    load_image = AsyncMock()
+    monkeypatch.setattr("kiosque.tui.preview._load_image", load_image)
+    app = make_app(service)
+    browser = MagicMock()
+    monkeypatch.setattr(app, "open_url", browser)
+
+    async def run():
+        async with app.run_test(size=(120, 45)) as pilot:
+            app.push_screen(MarkdownModalScreen(f"![Photo](<{url}>)"))
+            await pilot.pause()
+            photo = app.screen.query_one(RemotePhoto)
+            assert await pilot.click(photo.query_one(Button), offset=(4, 1))
+            browser.assert_called_once_with(url)
+            load_image.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_preview_link_opens_in_kiosque_or_replaces_post(
+    service, monkeypatch, success
+):
+    post = "https://x.com/example/status/5678"
+    article = "https://example.org/article"
+    site = MagicMock()
+    site.full_text.side_effect = lambda url: (
+        f"[Article]({article})" if url == post else "# The article"
+    )
+    monkeypatch.setattr("kiosque.tui.raindrop.Website.instance", lambda _: site)
+    monkeypatch.setattr(
+        "kiosque.tui.tui.validate_raindrop_config", lambda: None
+    )
+    monkeypatch.setattr("kiosque.tui.tui.validate_github_config", lambda: None)
+    app = make_app(service)
+    api = object.__new__(RaindropAPI)
+    request = httpx.Request("PUT", "https://api.raindrop.io/rest/v1/raindrop/1")
+    put = AsyncMock(
+        return_value=httpx.Response(
+            200 if success else 500,
+            request=request,
+            json={
+                "item": {
+                    "_id": 1,
+                    "title": article,
+                    "link": article,
+                    "created": "2026-01-01T00:00:00Z",
+                    "lastUpdate": "2026-01-01T00:00:00Z",
+                    "collection": {"_id": 0},
+                    "tags": ["reading"],
+                    "type": "article",
+                    "user": {},
+                }
+            },
+        )
+    )
+    api.async_client = MagicMock(put=put)
+    browser = MagicMock()
+    monkeypatch.setattr(app, "open_url", browser)
+    notify = MagicMock()
+    monkeypatch.setattr(app, "notify", notify)
+
+    async def click_link(pilot):
+        document = app.screen.query_one(Markdown)
+        document.post_message(Markdown.LinkClicked(document, article))
+        await pilot.pause()
+        assert isinstance(app.screen, LinkActions)
+
+    async def run():
+        async with app.run_test(size=(120, 45)) as pilot:
+            app.raindrop_client = api
+            entry = bookmark(post)
+            await app.query_one(VerticalScroll).mount(entry)
+            entry.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            await click_link(pilot)
+            await pilot.click("#browser")
+            browser.assert_called_once_with(article)
+            await click_link(pilot)
+            await pilot.click("#preview")
+            await pilot.pause()
+            assert isinstance(app.screen, MarkdownModalScreen)
+            assert app.screen.content == "# The article"
+            put.assert_not_awaited()
+            await pilot.press("space")
+            await click_link(pilot)
+            assert await pilot.click("#replace", offset=(8, 1))
+            await pilot.pause()
+            assert put.await_count == 1, notify.call_args_list
+            assert entry.url == (article if success else post)
+            assert entry.item_id == 1
+            assert isinstance(app.screen, MarkdownModalScreen) is not success
+            if success:
+                assert entry.tags == ["reading"]
+
+    asyncio.run(run())
+    put.assert_awaited_once_with(
+        str(request.url),
+        json={
+            "link": article,
+            "title": article,
+            "excerpt": "",
+            "pleaseParse": {},
+        },
+    )
 
 
 def test_unsupported_preview_does_not_open_media_picker(service, monkeypatch):

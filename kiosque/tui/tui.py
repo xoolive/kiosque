@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from typing import ClassVar
+from urllib.parse import urljoin
 
 from rich.text import Text
 from textual import events, on
@@ -16,7 +17,6 @@ from textual.widgets import (
     Footer,
     Header,
     Input,
-    MarkdownViewer,
     Static,
     TabbedContent,
     TabPane,
@@ -31,6 +31,7 @@ from kiosque.core.config import (
     validate_raindrop_config,
     validate_tui_config,
 )
+from kiosque.core.markdown import web_url
 from kiosque.core.media import (
     DownloadCancelled,
     DownloadSelection,
@@ -39,7 +40,13 @@ from kiosque.core.media import (
 from kiosque.core.website import Website
 from kiosque.tui.github import GitHubEntry
 from kiosque.tui.media import MediaDownload, MediaModalScreen
-from kiosque.tui.raindrop import Entry
+from kiosque.tui.preview import (
+    LinkAction,
+    LinkActions,
+    PreviewViewer,
+    prepare_native_images,
+)
+from kiosque.tui.raindrop import Entry, preview_url, social_post_url
 
 logging.basicConfig(handlers=[TextualHandler()])
 
@@ -212,8 +219,17 @@ class MarkdownModalScreen(ModalScreen):
         Binding("s", "save", "Save"),
     ]
 
-    def __init__(self, markdown_text: str, **kwargs):
+    def __init__(
+        self,
+        markdown_text: str,
+        *,
+        source_url: str = "",
+        social_entry: Entry | None = None,
+        **kwargs,
+    ):
         self.markdown_text = markdown_text
+        self.source_url = source_url
+        self.social_entry = social_entry
         # Parse YAML frontmatter if present
         self.metadata = {}
         self.content = markdown_text
@@ -251,16 +267,50 @@ class MarkdownModalScreen(ModalScreen):
                 header_lines.append("---\n\n")
 
             formatted_content = "".join(header_lines) + self.content
-            yield MarkdownViewer(
-                formatted_content, show_table_of_contents=False
-            )
         else:
-            yield MarkdownViewer(
-                self.markdown_text, show_table_of_contents=False
-            )
+            formatted_content = self.markdown_text
+        yield PreviewViewer(formatted_content, show_table_of_contents=False)
 
     def action_close(self):
         self.dismiss()
+
+    @on(PreviewViewer.LinkSelected)
+    def on_preview_link(self, event: PreviewViewer.LinkSelected) -> None:
+        event.stop()
+        base = self.source_url or self.metadata.get("url", "")
+        try:
+            target = urljoin(base, event.href) if web_url(base) else event.href
+        except ValueError:
+            target = ""
+        if not web_url(target):
+            self.notify("Only web links can be opened", severity="warning")
+            return
+        app = self.app
+        entry = self.social_entry
+        can_replace = (
+            isinstance(app, Kiosque)
+            and app.raindrop_client is not None
+            and entry is not None
+            and entry.is_mounted
+            and social_post_url(entry.url) == self.source_url
+            and target != self.source_url
+        )
+
+        async def choose(action: LinkAction | None) -> None:
+            if action == "browser":
+                app.open_url(target)
+            elif action == "preview" and isinstance(app, Kiosque):
+                await preview_url(app, target)
+            elif (
+                action == "replace"
+                and can_replace
+                and entry
+                and isinstance(app, Kiosque)
+            ):
+                if await app.replace_raindrop_link(entry, target):
+                    self.dismiss()
+
+        app.push_screen(LinkActions(target, can_replace=can_replace), choose)
 
     async def action_save(self) -> None:
         url = self.metadata.get("url")
@@ -509,6 +559,24 @@ class Kiosque(App):
         # Re-render the entry to show updated tags
         await entry.recompose()
 
+    async def replace_raindrop_link(self, entry: Entry, url: str) -> bool:
+        if not self.raindrop_client or not web_url(url):
+            return False
+        try:
+            updated = await self.raindrop_client.replace_link_async(
+                entry.item_id, url
+            )
+        except Exception as exc:
+            self.notify(
+                f"Could not replace the bookmark: {exc}", severity="error"
+            )
+            return False
+        entry.set_item(updated)
+        if entry.is_mounted:
+            await entry.recompose()
+        self.notify("Post replaced in the reading list")
+        return True
+
     async def unstar_repo(self, entry: GitHubEntry) -> None:
         """Unstar a GitHub repository."""
         if not self.github_client:
@@ -719,6 +787,7 @@ url: {entry.url}
 
 
 def main() -> None:
+    prepare_native_images()
     app = Kiosque()
     app.run()
 

@@ -387,14 +387,15 @@ class MediaService:
         # in memory and is never written into the display cache.
         try:
             if not options["skip_download"]:
-                with YoutubeDL(options) as ydl:
+                # yt-dlp mutates its options in place, including outtmpl.
+                with YoutubeDL(copy.deepcopy(options)) as ydl:
                     ydl.process_ie_result(copy.deepcopy(raw), download=True)
             tracks = {track.key: track for track in info.subtitles}
             for key in selection.subtitles:
                 check_cancel()
                 track = tracks[key]
                 progress(f"Downloading {track.label}…")
-                subtitle_options = dict(options)
+                subtitle_options = copy.deepcopy(options)
                 track_id = hashlib.sha256(key.encode()).hexdigest()[:10]
                 subtitle_options.update(
                     {

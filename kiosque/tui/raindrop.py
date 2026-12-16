@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import re
 import webbrowser
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
 
 import pyperclip
 from textual.app import ComposeResult
@@ -18,7 +19,7 @@ from kiosque.core.media import has_media_extractor
 from kiosque.core.website import Website
 
 if TYPE_CHECKING:
-    pass
+    from .tui import Kiosque
 
 
 class Entry(Button):
@@ -37,20 +38,20 @@ class Entry(Button):
     ]
 
     def __init__(self, elt: RaindropItem):
+        self.item_id = elt.id_
+        super().__init__()
+        self.set_item(elt)
+
+    def set_item(self, item: RaindropItem) -> None:
         from .tui import parse_github_url
 
-        self.title = elt.title
-        self.url = str(elt.link)
-        self.added = elt.created
-        self.excerpt = elt.excerpt
-        self.tags = elt.tags
-        self.item_id = elt.id_
-        self._github_repo: tuple[str, str] | None = None
-        self._is_starred: bool | None = None
-        super().__init__()
-
-        # Check if this is a GitHub URL
+        self.title = item.title
+        self.url = str(item.link)
+        self.added = item.created
+        self.excerpt = item.excerpt or ""
+        self.tags = item.tags
         self._github_repo = parse_github_url(self.url)
+        self._is_starred: bool | None = None
 
     def check_action(
         self, action: str, parameters: tuple[object, ...]
@@ -127,70 +128,7 @@ class Entry(Button):
         await self.app.delete_raindrop(self)  # type: ignore
 
     async def action_preview(self) -> None:
-        from .tui import MarkdownModalScreen
-
-        # Check if this is a GitHub repo and we have a GitHub client
-        if (
-            self._github_repo
-            and hasattr(self.app, "github_client")
-            and self.app.github_client
-        ):  # type: ignore
-            owner, repo = self._github_repo
-            self.notify("Loading GitHub README...")
-            try:
-                # Get README content from GitHub API
-                readme = await self.app.github_client.get_readme_async(
-                    owner, repo
-                )  # type: ignore
-                if readme:
-                    # Add frontmatter for nice display
-                    frontmatter = f"""---
-title: {self.title}
-description: {owner}/{repo}
-url: {self.url}
----
-
-"""
-                    modal = MarkdownModalScreen(frontmatter + readme)
-                    self.app.push_screen(modal)
-                else:
-                    self.notify("No README found", severity="warning")
-                return
-            except Exception as e:
-                self.notify(
-                    f"Error loading GitHub README: {e}", severity="error"
-                )
-                return
-
-        # Dedicated extractors (YouTube, ARTE, etc.) take priority over article
-        # resolution, which otherwise fetches unknown URLs just to reject them.
-        if await asyncio.to_thread(has_media_extractor, self.url):
-            self.action_media()
-            return
-
-        # Keep article previews and the usual unsupported-preview warning.
-        # Generic/embedded media discovery is an explicit action (m), not a
-        # fallback for every URL. Website resolution may itself perform I/O.
-        try:
-            instance = await asyncio.to_thread(Website.instance, self.url)
-        except ValueError:
-            self.notify("No preview available", severity="warning")
-            return
-        except Exception as exc:
-            self.notify(f"Error loading preview: {exc}", severity="error")
-            return
-
-        self.notify("Loading preview...")
-
-        try:
-            # Run sync full_text in thread pool to avoid blocking
-            content_markdown = await asyncio.to_thread(
-                instance.full_text, self.url
-            )
-            modal = MarkdownModalScreen(content_markdown)
-            self.app.push_screen(modal)
-        except Exception as e:
-            self.notify(f"Error loading preview: {e}", severity="error")
+        await preview_url(cast("Kiosque", self.app), self.url, entry=self)
 
     def action_media(self) -> None:
         """Explicitly discover media, including videos embedded in articles."""
@@ -264,3 +202,74 @@ url: {self.url}
         # Get the search bar and switch it to tag mode
         search_bar = self.app.query_one("SearchBar")  # type: ignore
         search_bar.enter_tag_mode(self)
+
+
+def social_post_url(url: str) -> str | None:
+    parsed = urlsplit(url)
+    if parsed.hostname in {
+        "x.com",
+        "www.x.com",
+        "twitter.com",
+        "www.twitter.com",
+    } and re.fullmatch(r"/[^/]+/status/\d+/?", parsed.path):
+        return parsed._replace(netloc="x.com").geturl()
+    if parsed.hostname == "bsky.app" and re.fullmatch(
+        r"/profile/[^/]+/post/[^/]+/?", parsed.path
+    ):
+        return url
+    return None
+
+
+async def preview_url(
+    app: Kiosque, url: str, *, entry: Entry | None = None
+) -> None:
+    from .tui import MarkdownModalScreen, parse_github_url
+
+    repo = parse_github_url(url)
+    if repo and app.github_client:
+        app.notify("Loading GitHub README...")
+        try:
+            readme = await app.github_client.get_readme_async(*repo)
+            if readme:
+                title = entry.title if entry else "/".join(repo)
+                frontmatter = (
+                    f"---\ntitle: {title}\ndescription: {'/'.join(repo)}\n"
+                    f"url: {url}\n---\n\n"
+                )
+                app.push_screen(
+                    MarkdownModalScreen(frontmatter + readme, source_url=url)
+                )
+            else:
+                app.notify("No README found", severity="warning")
+        except Exception as exc:
+            app.notify(f"Error loading GitHub README: {exc}", severity="error")
+        return
+
+    # Social URLs match yt-dlp even without a video; read the post first.
+    social = social_post_url(url)
+    if social is None and await asyncio.to_thread(has_media_extractor, url):
+        app.preview_media(url)
+        return
+
+    target = social or url
+    try:
+        instance = await asyncio.to_thread(Website.instance, target)
+    except ValueError:
+        app.notify("No preview available", severity="warning")
+        return
+    except Exception as exc:
+        app.notify(f"Error loading preview: {exc}", severity="error")
+        return
+
+    app.notify("Loading preview...")
+    try:
+        content = await asyncio.to_thread(instance.full_text, target)
+        app.push_screen(
+            MarkdownModalScreen(
+                content,
+                source_url=target,
+                social_entry=entry if social else None,
+            )
+        )
+    except Exception as exc:
+        app.notify(f"Error loading preview: {exc}", severity="error")

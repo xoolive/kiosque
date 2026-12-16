@@ -57,6 +57,8 @@ def test_real_library_merges_video_and_audio(
     local_media, tmp_path, monkeypatch
 ):
     base, _ = local_media
+    french = "WEBVTT\n\n00:00.000 --> 00:00.100\nBonjour\n"
+    (tmp_path / "captions-fr.vtt").write_text(french)
     subprocess.run(
         [
             "ffmpeg",
@@ -102,11 +104,17 @@ def test_real_library_merges_video_and_audio(
                 "acodec": "none",
             },
         ],
+        "subtitles": {
+            "en": [{"ext": "vtt", "url": f"{base}/captions.vtt"}],
+            "fr": [{"ext": "vtt", "url": f"{base}/captions-fr.vtt"}],
+        },
     }
     monkeypatch.setattr(service, "_extract", lambda _: raw)
     destination = service.download(
         f"{base}/video.mp4",
-        DownloadSelection(video="v"),
+        DownloadSelection(
+            video="v", subtitles=["manual:fr:vtt", "manual:en:vtt"]
+        ),
         threading.Event(),
         lambda _: None,
     )
@@ -129,6 +137,13 @@ def test_real_library_merges_video_and_audio(
     )
     streams = json.loads(probe.stdout)["streams"]
     assert {stream["codec_type"] for stream in streams} == {"video", "audio"}
+    subtitles = {
+        path.name.split(".")[-2]: path.read_text()
+        for path in destination.glob("*.vtt")
+    }
+    assert set(subtitles) == {"en", "fr"}
+    assert "Hello" in subtitles["en"]
+    assert subtitles["fr"] == french
 
 
 def test_real_library_generic_discovery_and_download(local_media, tmp_path):
