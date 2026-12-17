@@ -15,6 +15,7 @@ from textual.widgets import (
     Footer,
     Markdown,
     MarkdownViewer,
+    ProgressBar,
     Select,
     SelectionList,
     Static,
@@ -24,13 +25,15 @@ from kiosque.api.raindrop import RaindropAPI, RaindropItem
 from kiosque.core.config import MediaConfig
 from kiosque.core.media import (
     DownloadCancelled,
+    DownloadProgress,
     DownloadSelection,
     MediaFormat,
     MediaInfo,
     MediaService,
     SubtitleTrack,
 )
-from kiosque.tui.media import MediaDownload, MediaModalScreen
+from kiosque.core.media_collection import CollectionVideo
+from kiosque.tui.media import DownloadsScreen, MediaDownload, MediaModalScreen
 from kiosque.tui.preview import LinkActions, RemotePhoto
 from kiosque.tui.raindrop import Entry
 from kiosque.tui.tui import Kiosque, MarkdownModalScreen
@@ -82,22 +85,72 @@ def footer_key(screen, key):
     )
 
 
-def bookmark(url=URL):
-    return Entry(
-        RaindropItem.model_validate(
-            {
-                "_id": 1,
-                "title": "Example",
-                "excerpt": "Description",
-                "link": url,
-                "created": "2026-01-01T00:00:00Z",
-                "lastUpdate": "2026-01-01T00:00:00Z",
-                "collection": {"_id": 0},
-                "type": "video",
-                "user": {},
-            }
-        )
+def raindrop_item(url=URL, *, item_id=1, title="Example"):
+    return RaindropItem.model_validate(
+        {
+            "_id": item_id,
+            "title": title,
+            "excerpt": "Description",
+            "link": url,
+            "created": "2026-01-01T00:00:00Z",
+            "lastUpdate": "2026-01-01T00:00:00Z",
+            "collection": {"_id": 0},
+            "type": "video",
+            "user": {},
+        }
     )
+
+
+def bookmark(url=URL):
+    return Entry(raindrop_item(url))
+
+
+def test_raindrop_pages_are_visible_before_the_refresh_finishes(
+    service, monkeypatch
+):
+    monkeypatch.setattr(
+        "kiosque.tui.tui.validate_raindrop_config", lambda: None
+    )
+    monkeypatch.setattr("kiosque.tui.tui.validate_github_config", lambda: None)
+    app = make_app(service)
+
+    async def run():
+        second_page = asyncio.Event()
+        first_page_visible = asyncio.Event()
+        duplicate = raindrop_item(item_id=2, title="Newest")
+
+        async def pages():
+            yield [duplicate, raindrop_item(item_id=3, title="Also new")]
+            first_page_visible.set()
+            await second_page.wait()
+            yield [duplicate, raindrop_item(item_id=4, title="Older new")]
+
+        async with app.run_test(size=(120, 45)):
+            app.raindrop_client = MagicMock(iter_item_pages_async=pages)
+            container = app.query_one("#raindrop-entries", VerticalScroll)
+            await container.mount(bookmark())
+            refresh = asyncio.create_task(app._refresh_raindrop())
+            try:
+                await asyncio.wait_for(first_page_visible.wait(), 2)
+                assert not refresh.done()
+                assert [entry.item_id for entry in container.query(Entry)] == [
+                    2,
+                    3,
+                    1,
+                ]
+                second_page.set()
+                await asyncio.wait_for(refresh, 2)
+                assert [entry.item_id for entry in container.query(Entry)] == [
+                    2,
+                    3,
+                    4,
+                    1,
+                ]
+            finally:
+                second_page.set()
+                await refresh
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("size", [(80, 24), (140, 80)])
@@ -323,7 +376,7 @@ def test_download_survives_close_and_can_be_cancelled_on_reopen(
 
     def download(url, selection, cancel, progress):
         started.set()
-        progress("Downloading 10%")
+        progress(DownloadProgress("Downloading 10%", 10))
         assert cancel.wait(5)
         raise DownloadCancelled()
 
@@ -407,6 +460,76 @@ def test_job_history_keeps_active_jobs_in_order(service, monkeypatch):
             assert current.status.startswith("Saved to ")
 
     asyncio.run(run())
+
+
+def test_collection_switches_titles_and_downloads_two_in_parallel(
+    service, monkeypatch
+):
+    collection = "https://www.france.tv/collection/japanimation/"
+    first = "https://www.france.tv/films/films-d-animation/123-first.html"
+    second = "https://www.france.tv/films/films-d-animation/456-second.html"
+    discover = AsyncMock(
+        return_value=[
+            CollectionVideo("First", first),
+            CollectionVideo("Second", second),
+        ]
+    )
+    monkeypatch.setattr("kiosque.tui.media.discover_collection", discover)
+    original = service.cached(URL)
+    assert original is not None
+    service._store(
+        first, original.model_copy(update={"title": "First", "id": "first"})
+    )
+    service._store(
+        second, original.model_copy(update={"title": "Second", "id": "second"})
+    )
+    started = {first: threading.Event(), second: threading.Event()}
+    finish = threading.Event()
+
+    def download(url, selection, cancel, progress):
+        progress(DownloadProgress("Downloading 25%", 25))
+        started[url].set()
+        assert finish.wait(8)
+        assert not cancel.is_set()
+        return service.config.download_dir
+
+    monkeypatch.setattr(service, "download", download)
+    app = make_app(service)
+
+    async def run():
+        async with app.run_test(size=(120, 45)) as pilot:
+            entry = bookmark(collection)
+            await app.query_one(VerticalScroll).mount(entry)
+            entry.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, MediaModalScreen)
+            assert screen.info is not None and screen.info.title == "First"
+            try:
+                await pilot.press("ctrl+s")
+                assert await asyncio.to_thread(started[first].wait, 2)
+                screen.query_one("#media-collection", Select).value = second
+                await pilot.pause()
+                assert screen.info is not None and screen.info.title == "Second"
+                await pilot.press("ctrl+s")
+                assert await asyncio.to_thread(started[second].wait, 2)
+                await pilot.pause(0.3)
+                assert [bar.progress for bar in screen.query(ProgressBar)] == [
+                    25,
+                    25,
+                ]
+                await pilot.press("space", "D")
+                await pilot.pause()
+                assert isinstance(app.screen, DownloadsScreen)
+                assert len(app.screen.query(ProgressBar)) == 2
+                assert all(not job.done for job in app._media_downloads)
+            finally:
+                finish.set()
+                await app.workers.wait_for_complete()
+
+    asyncio.run(run())
+    discover.assert_awaited_once_with(collection)
 
 
 def test_space_routes_media_without_article_network_request(

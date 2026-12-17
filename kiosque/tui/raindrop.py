@@ -16,6 +16,7 @@ from textual.widgets import Button
 
 from kiosque.api.raindrop import RaindropItem
 from kiosque.core.media import has_media_extractor
+from kiosque.core.media_collection import is_france_tv_collection
 from kiosque.core.website import Website
 
 if TYPE_CHECKING:
@@ -247,7 +248,10 @@ async def preview_url(
 
     # Social URLs match yt-dlp even without a video; read the post first.
     social = social_post_url(url)
-    if social is None and await asyncio.to_thread(has_media_extractor, url):
+    if social is None and (
+        is_france_tv_collection(url)
+        or await asyncio.to_thread(has_media_extractor, url)
+    ):
         app.preview_media(url)
         return
 

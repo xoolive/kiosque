@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,12 @@ class MediaError(Exception):
 
 class DownloadCancelled(MediaError):
     """A cooperatively cancelled download."""
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    message: str
+    percent: float | None = None  # Percentage of the current file, if known.
 
 
 class MediaFormat(BaseModel):
@@ -334,7 +341,7 @@ class MediaService:
         url: str,
         selection: DownloadSelection,
         cancel: threading.Event,
-        progress: Callable[[str], None],
+        progress: Callable[[DownloadProgress], None],
     ) -> Path:
         """Refresh signed URLs, validate exact selections, then download.
 
@@ -355,18 +362,21 @@ class MediaService:
                 )
                 downloaded = data.get("downloaded_bytes", 0)
                 percent = (
-                    f"{downloaded / total:.0%}"
-                    if total
-                    else f"{downloaded / 1024**2:.1f}MiB"
+                    min(100.0, downloaded / total * 100) if total else None
                 )
-                progress(f"Downloading {percent}")
+                size = (
+                    f"{percent:.0f}%"
+                    if percent is not None
+                    else f"{downloaded / 1024**2:.1f} MiB"
+                )
+                progress(DownloadProgress(f"Downloading {size}", percent))
             elif status == "finished":
-                progress("Processing downloaded files…")
+                progress(DownloadProgress("Processing downloaded files…"))
             else:
-                progress("Merging / processing…")
+                progress(DownloadProgress("Merging / processing…"))
 
         check_cancel()
-        progress("Refreshing download URLs…")
+        progress(DownloadProgress("Refreshing download URLs…"))
         raw = self._extract(url)
         check_cancel()
         info = normalize_info(raw)
@@ -394,7 +404,7 @@ class MediaService:
             for key in selection.subtitles:
                 check_cancel()
                 track = tracks[key]
-                progress(f"Downloading {track.label}…")
+                progress(DownloadProgress(f"Downloading {track.label}…"))
                 subtitle_options = copy.deepcopy(options)
                 track_id = hashlib.sha256(key.encode()).hexdigest()[:10]
                 subtitle_options.update(

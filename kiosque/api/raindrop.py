@@ -1,3 +1,4 @@
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
@@ -108,20 +109,36 @@ class RaindropAPI:
         response.raise_for_status()
         return [RaindropItem(**item) for item in response.json()["items"]]
 
+    async def iter_item_pages_async(
+        self, page: int = 0
+    ) -> AsyncIterator[list[RaindropItem]]:
+        """Yield the most recent page first without waiting for later pages."""
+        per_page = 25
+        seen = page * per_page
+        while True:
+            response = await self.async_client.get(
+                "https://api.raindrop.io/rest/v1/raindrops/0",
+                params={"page": page, "perpage": per_page, "sort": "-created"},
+            )
+            response.raise_for_status()
+            data = response.json()
+            items = data["items"]
+            if not items:
+                return
+            yield [RaindropItem.model_validate(item) for item in items]
+            seen += len(items)
+            if seen >= data["count"]:
+                return
+            page += 1
+
     async def get_items_async(
         self, page: int = 0, cumul: None | list[RaindropItem] = None
     ) -> list[RaindropItem]:
-        response = await self.async_client.get(
-            f"https://api.raindrop.io/rest/v1/raindrops/0?page={page}"
-        )
-        response.raise_for_status()
-        json = response.json()
         if cumul is None:
             cumul = []
-        cumul.extend([RaindropItem(**item) for item in json["items"]])
-        if len(cumul) == json["count"]:
-            return cumul
-        return await self.get_items_async(page=page + 1, cumul=cumul)
+        async for items in self.iter_item_pages_async(page):
+            cumul.extend(items)
+        return cumul
 
     def get_collections(self) -> list[dict[str, Any]]:
         response = self.client.get(
