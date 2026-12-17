@@ -27,6 +27,7 @@ from kiosque.core.media import (
     DownloadCancelled,
     DownloadProgress,
     DownloadSelection,
+    EpisodeName,
     MediaFormat,
     MediaInfo,
     MediaService,
@@ -462,16 +463,28 @@ def test_job_history_keeps_active_jobs_in_order(service, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "collection",
+    [
+        "https://www.france.tv/collection/japanimation/",
+        "https://www.arte.tv/fr/videos/RC-027513/twin-peaks/",
+    ],
+)
 def test_collection_switches_titles_and_downloads_two_in_parallel(
-    service, monkeypatch
+    service, monkeypatch, collection
 ):
-    collection = "https://www.france.tv/collection/japanimation/"
     first = "https://www.france.tv/films/films-d-animation/123-first.html"
     second = "https://www.france.tv/films/films-d-animation/456-second.html"
+    episodes = [
+        EpisodeName(series="Twin Peaks", season=number, number=1)
+        if "arte.tv" in collection
+        else None
+        for number in (1, 2)
+    ]
     discover = AsyncMock(
         return_value=[
-            CollectionVideo("First", first),
-            CollectionVideo("Second", second),
+            CollectionVideo("First", first, episodes[0]),
+            CollectionVideo("Second", second, episodes[1]),
         ]
     )
     monkeypatch.setattr("kiosque.tui.media.discover_collection", discover)
@@ -512,6 +525,10 @@ def test_collection_switches_titles_and_downloads_two_in_parallel(
                 screen.query_one("#media-collection", Select).value = second
                 await pilot.pause()
                 assert screen.info is not None and screen.info.title == "Second"
+                destination = screen.query_one("#media-destination", Static)
+                assert str(service.download_destination(episodes[1])) in str(
+                    destination.render()
+                )
                 await pilot.press("ctrl+s")
                 assert await asyncio.to_thread(started[second].wait, 2)
                 await pilot.pause(0.3)
@@ -524,12 +541,15 @@ def test_collection_switches_titles_and_downloads_two_in_parallel(
                 assert isinstance(app.screen, DownloadsScreen)
                 assert len(app.screen.query(ProgressBar)) == 2
                 assert all(not job.done for job in app._media_downloads)
+                assert [
+                    job.selection.episode for job in app._media_downloads
+                ] == episodes
             finally:
                 finish.set()
                 await app.workers.wait_for_complete()
 
     asyncio.run(run())
-    discover.assert_awaited_once_with(collection)
+    discover.assert_awaited_once_with(collection, service)
 
 
 def test_space_routes_media_without_article_network_request(

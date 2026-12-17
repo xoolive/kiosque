@@ -13,7 +13,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from kiosque.core.config import MediaConfig
-from kiosque.core.media import DownloadSelection, MediaService
+from kiosque.core.media import DownloadSelection, EpisodeName, MediaService
 
 
 @pytest.fixture
@@ -53,8 +53,12 @@ def local_media(tmp_path):
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
     reason="Optional external ffmpeg tools are not installed",
 )
+@pytest.mark.parametrize(
+    "episode",
+    [None, EpisodeName(series="Twin Peaks", season=1, number=1, title="Pilot")],
+)
 def test_real_library_merges_video_and_audio(
-    local_media, tmp_path, monkeypatch
+    local_media, tmp_path, monkeypatch, episode
 ):
     base, _ = local_media
     french = "WEBVTT\n\n00:00.000 --> 00:00.100\nBonjour\n"
@@ -113,13 +117,21 @@ def test_real_library_merges_video_and_audio(
     destination = service.download(
         f"{base}/video.mp4",
         DownloadSelection(
-            video="v", subtitles=["manual:fr:vtt", "manual:en:vtt"]
+            video="v",
+            subtitles=["manual:fr:vtt", "manual:en:vtt"],
+            episode=episode,
         ),
         threading.Event(),
         lambda _: None,
     )
+    base_dir = service.config.download_dir.resolve()
+    assert destination == (
+        base_dir / "Twin Peaks" / "Saison 01" if episode else base_dir
+    )
     output = list(destination.glob("*.mkv"))
     assert len(output) == 1
+    expected = "Twin Peaks S01E01 Pilot" if episode else "Merge"
+    assert output[0].name == f"{expected}.mkv"
     probe = subprocess.run(
         [
             "ffprobe",
@@ -137,10 +149,12 @@ def test_real_library_merges_video_and_audio(
     )
     streams = json.loads(probe.stdout)["streams"]
     assert {stream["codec_type"] for stream in streams} == {"video", "audio"}
-    subtitles = {
-        path.name.split(".")[-2]: path.read_text()
-        for path in destination.glob("*.vtt")
+    paths = list(destination.glob("*.vtt"))
+    assert {path.name for path in paths} == {
+        f"{expected}.fr.vtt",
+        f"{expected}.en.vtt",
     }
+    subtitles = {path.name.split(".")[-2]: path.read_text() for path in paths}
     assert set(subtitles) == {"en", "fr"}
     assert "Hello" in subtitles["en"]
     assert subtitles["fr"] == french
@@ -164,7 +178,15 @@ def test_real_library_generic_discovery_and_download(local_media, tmp_path):
         lambda _: None,
     )
     output = list(destination.glob("*.wav"))
-    assert len(output) == 1
+    assert [path.name for path in output] == ["sample.wav"]
+    assert output[0].read_bytes() == expected
+    service.download(
+        url,
+        DownloadSelection(audio=info.formats[0].id),
+        threading.Event(),
+        lambda _: None,
+    )
+    assert (destination / "sample (2).wav").read_bytes() == expected
     assert output[0].read_bytes() == expected
 
 
@@ -214,7 +236,9 @@ def test_real_library_downloads_all_selected_subtitle_variants(
         threading.Event(),
         lambda _: None,
     )
-    assert len(list(destination.glob("*.vtt"))) == 2
-    assert len(list(destination.glob("*.srt"))) == 1
-    assert not list(destination.glob("*.wav"))
+    assert {p.name for p in destination.iterdir()} == {
+        "Local captions.en.vtt",
+        "Local captions.en.srt",
+        "Local captions.auto.en.vtt",
+    }
     assert all("Hello" in path.read_text() for path in destination.iterdir())

@@ -226,6 +226,13 @@ format picker with a title selector at the top. Choose an individual title and
 its tracks, then start the download. You can immediately choose another title
 and start another download; the collection is not downloaded as a single playlist.
 The selector lists the playback cards found on the public collection page.
+ARTE collection URLs containing `/videos/RC-…/` use the same selector. It lists
+individual episodes across the available seasons; formats are fetched only for
+the selected episode. When the catalogue provides episode numbers, files start
+with the series title and `S01E01` (or `E01` for a single-season series), followed
+by the episode title if available. Video, audio and subtitle files share this
+prefix and are saved together under `Series title/Saison 01`, or the appropriate
+season number. Films and unnumbered titles stay in the configured download folder.
 
 Choose a video/version, audio track and any subtitle languages/formats. Labels
 include the format ID, codecs, quality, language, version notes and file size when
@@ -242,8 +249,10 @@ Actions appear in the same clickable key-hint footer as the main window:
 closes the preview. Unavailable actions remain visible but dimmed.
 
 Click **Download** in the footer or press `Ctrl+s`. Separate tracks merge into MKV without
-re-encoding, and subtitles are saved as separate sidecar files. Different media
-versions and subtitle variants receive distinct filenames. Up to three downloads
+re-encoding, and subtitles are saved as separate sidecar files. For example,
+`Chinatown.mkv` and `Chinatown.fr.vtt` share a name that players can match.
+Automatic captions include `.auto`; a name collision adds ` (2)`, ` (3)`, and so on
+without overwriting an existing file. Up to three downloads
 run in parallel; further jobs wait for a slot. The picker shows a progress bar
 for each active job. Percentages apply to the current file, not the entire job;
 when a size is unknown, the bar is indeterminate. Press `D` from the main screen

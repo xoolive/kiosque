@@ -31,8 +31,9 @@ from kiosque.core.media import (
     MediaService,
 )
 from kiosque.core.media_collection import (
+    CollectionVideo,
     discover_collection,
-    is_france_tv_collection,
+    is_media_collection,
 )
 
 
@@ -171,8 +172,8 @@ class MediaModalScreen(ModalScreen[None]):
     ) -> None:
         super().__init__()
         self.url = url
-        self.collection_url = url if is_france_tv_collection(url) else None
-        self._titles: dict[str, str] = {}
+        self.collection_url = url if is_media_collection(url) else None
+        self._titles: dict[str, CollectionVideo] = {}
         self.service = service
         self.jobs = jobs
         self.start_download = start_download
@@ -184,7 +185,7 @@ class MediaModalScreen(ModalScreen[None]):
         with Vertical(id="media-panel"):
             with VerticalScroll(id="media-form"):
                 if self.collection_url:
-                    yield Label("France TV collection · Choose a title")
+                    yield Label("Collection · Choose a title or episode")
                     yield Select[str](
                         [("Loading collection…", self.collection_url)],
                         allow_blank=False,
@@ -195,7 +196,7 @@ class MediaModalScreen(ModalScreen[None]):
                 yield Static("Loading media…", id="media-title", markup=False)
                 yield Static(self.url, id="media-url", markup=False)
                 yield Static(
-                    f"Download to: {self.service.config.download_dir}",
+                    f"Download to: {self.service.download_destination()}",
                     id="media-destination",
                     markup=False,
                 )
@@ -263,13 +264,13 @@ class MediaModalScreen(ModalScreen[None]):
 
     async def _load_collection(self, url: str) -> None:
         status = self.query_one("#media-cache", Static)
-        status.update("Loading France TV collection…")
+        status.update("Loading collection…")
         try:
-            videos = await discover_collection(url)
+            videos = await discover_collection(url, self.service)
         except Exception as exc:
             status.update(f"Could not load collection: {exc} · r to retry")
             return
-        self._titles = {video.url: video.title for video in videos}
+        self._titles = {video.url: video for video in videos}
         selector = self.query_one("#media-collection", Select)
         selector.set_options([(Text(v.title), v.url) for v in videos])
         selector.disabled = False
@@ -287,8 +288,13 @@ class MediaModalScreen(ModalScreen[None]):
         self.url = url
         self.info = None
         self._selection_error = None
+        item = self._titles[url]
         self.query_one("#media-url", Static).update(url)
-        self.query_one("#media-title", Static).update(self._titles[url])
+        self.query_one("#media-title", Static).update(item.title)
+        destination = self.service.download_destination(item.episode)
+        self.query_one("#media-destination", Static).update(
+            f"Download to: {destination}"
+        )
         self.query_one("#media-cache", Static).update("Discovering formats…")
         video = self.query_one("#media-video", Select)
         video.disabled = True
@@ -443,7 +449,9 @@ class MediaModalScreen(ModalScreen[None]):
             return
         video = self.query_one("#media-video", Select).value
         audio = self.query_one("#media-audio", Select).value
+        item = self._titles.get(self.url)
         selection = DownloadSelection(
+            episode=item.episode if item else None,
             video=str(video)[2:] if str(video).startswith("f:") else None,
             audio=str(audio)[2:]
             if str(audio).startswith("f:")
