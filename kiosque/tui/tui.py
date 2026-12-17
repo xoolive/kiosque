@@ -39,7 +39,7 @@ from kiosque.core.media import (
 )
 from kiosque.core.website import Website
 from kiosque.tui.github import GitHubEntry
-from kiosque.tui.media import MediaDownload, MediaModalScreen
+from kiosque.tui.media import DownloadsScreen, MediaDownload, MediaModalScreen
 from kiosque.tui.preview import (
     LinkAction,
     LinkActions,
@@ -344,6 +344,7 @@ class Kiosque(App):
         Binding("ctrl+d", "down(5)", "Down by 5", show=False),
         Binding("ctrl+u", "up(5)", "Up by 5", show=False),
         ("r", "refresh", "Refresh"),
+        Binding("D", "downloads", "Downloads"),
         Binding("1", "switch_tab('raindrop-tab')", "Raindrop", show=False),
         Binding("2", "switch_tab('github-tab')", "GitHub", show=False),
     ]
@@ -357,6 +358,8 @@ class Kiosque(App):
         self._search_timer: asyncio.TimerHandle | None = None
         self._media_service: MediaService | None = None
         self._media_downloads: list[MediaDownload] = []
+        self._download_slots = asyncio.Semaphore(3)
+        self._raindrop_lock = asyncio.Lock()
 
     @property
     def media_service(self) -> MediaService:
@@ -377,8 +380,11 @@ class Kiosque(App):
             )
         )
 
+    def action_downloads(self) -> None:
+        self.push_screen(DownloadsScreen(self._media_downloads))
+
     def start_media_download(
-        self, url: str, selection: DownloadSelection
+        self, url: str, selection: DownloadSelection, title: str = ""
     ) -> MediaDownload:
         for job in self._media_downloads:
             if job.url == url and not job.done:
@@ -391,18 +397,21 @@ class Kiosque(App):
             for job in self._media_downloads
             if not job.done or id(job) in recent
         ]
-        job = MediaDownload(url, selection)
+        job = MediaDownload(url, selection, title=title, status="Queued…")
         self._media_downloads.append(job)
 
         async def download() -> None:
             try:
-                destination = await asyncio.to_thread(
-                    self.media_service.download,
-                    url,
-                    selection,
-                    job.cancel,
-                    lambda message: setattr(job, "status", message),
-                )
+                async with self._download_slots:
+                    if job.cancel.is_set():
+                        raise DownloadCancelled()
+                    destination = await asyncio.to_thread(
+                        self.media_service.download,
+                        url,
+                        selection,
+                        job.cancel,
+                        job.report,
+                    )
                 job.status = f"Saved to {destination}"
                 self.notify(job.status, title="Media download")
             except DownloadCancelled:
@@ -707,40 +716,48 @@ url: {entry.url}
             await self._refresh_github()
 
     async def _refresh_raindrop(self) -> None:
-        """Refresh Raindrop bookmarks."""
-        if not self.raindrop_client:
+        """Show each Raindrop page as it arrives, newest first."""
+        client = self.raindrop_client
+        if client is None or self._raindrop_lock.locked():
             return
-
-        try:
-            pane = self.query_one("#raindrop-tab")
-            container = pane.query_one(VerticalScroll)
-        except Exception:
-            container = self.query_one("#raindrop-entries")
-
-        try:
-            items = await self.raindrop_client.get_items_async()
-        except Exception as exc:
-            self.notify(
-                f"Raindrop error: {exc}".replace("[", "").replace("]", "")
-            )
-            return
-
-        new_entries = []
-        for item in items:
-            entry = Entry(item)
-            if entry not in container.children:
-                new_entries.append(entry)
-
-        # Mount new entries at the beginning (most recent first)
-        if new_entries and len(container.children) > 0:
-            for entry in reversed(new_entries):
-                await container.mount(entry, before=container.children[0])
-        elif new_entries:
-            for entry in new_entries:
-                await container.mount(entry)
-
-        # Update counts after loading
-        self.update_counts()
+        container = self.query_one("#raindrop-entries", VerticalScroll)
+        search = self.query_one(SearchBar)
+        known = {
+            entry.item_id
+            for entry in container.children
+            if isinstance(entry, Entry)
+        }
+        last_new: Entry | None = None
+        async with self._raindrop_lock:
+            try:
+                async for items in client.iter_item_pages_async():
+                    pattern = search.value if not search.tag_mode else ""
+                    try:
+                        re.compile(pattern)
+                    except re.error:
+                        pattern = ""
+                    new_entries = []
+                    for item in items:
+                        if item.id_ not in known:
+                            known.add(item.id_)
+                            entry = Entry(item)
+                            entry.set_class(
+                                bool(pattern) and not entry.match(pattern),
+                                "hidden",
+                            )
+                            new_entries.append(entry)
+                    if not new_entries:
+                        continue
+                    if last_new is not None and last_new.parent is container:
+                        await container.mount(*new_entries, after=last_new)
+                    elif container.children:
+                        await container.mount(*new_entries, before=0)
+                    else:
+                        await container.mount(*new_entries)
+                    last_new = new_entries[-1]
+                    self.update_counts()
+            except Exception as exc:
+                self.notify(f"Raindrop error: {exc}", markup=False)
 
     async def _refresh_github(self) -> None:
         """Refresh GitHub starred repositories."""

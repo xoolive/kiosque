@@ -10,13 +10,31 @@ from dataclasses import dataclass, field
 from typing import ClassVar
 
 from rich.text import Text
+from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Label, Select, SelectionList, Static
+from textual.widgets import (
+    Footer,
+    Label,
+    ProgressBar,
+    Select,
+    SelectionList,
+    Static,
+)
 
-from kiosque.core.media import DownloadSelection, MediaInfo, MediaService
+from kiosque.core.media import (
+    DownloadProgress,
+    DownloadSelection,
+    MediaInfo,
+    MediaService,
+)
+from kiosque.core.media_collection import (
+    CollectionVideo,
+    discover_collection,
+    is_media_collection,
+)
 
 
 @dataclass
@@ -26,6 +44,112 @@ class MediaDownload:
     status: str = "Starting…"
     cancel: threading.Event = field(default_factory=threading.Event)
     done: bool = False
+    title: str = ""
+    percent: float | None = None
+
+    def report(self, event: DownloadProgress) -> None:
+        self.status = event.message
+        self.percent = event.percent
+
+
+class DownloadRow(Vertical):
+    DEFAULT_CSS = """
+    DownloadRow { height: auto; }
+    DownloadRow Static {
+        height: 1; text-overflow: ellipsis; text-wrap: nowrap;
+    }
+    """
+
+    def __init__(self, job: MediaDownload) -> None:
+        super().__init__()
+        self.job = job
+        self.status_label = Static(markup=False)
+        self.bar = ProgressBar(show_eta=False)
+        self._state: tuple[str, float | None, bool] | None = None
+
+    def compose(self) -> ComposeResult:
+        yield self.status_label
+        yield self.bar
+
+    def update_progress(self) -> None:
+        job = self.job
+        status = (
+            "Cancellation requested…"
+            if job.cancel.is_set() and not job.done
+            else job.status
+        )
+        state = status, job.percent, job.done
+        if state == self._state:
+            return
+        self._state = state
+        self.status_label.update(f"{job.title or job.url} · {status}")
+        self.bar.update(
+            total=100 if job.percent is not None else None,
+            progress=job.percent or 0,
+        )
+        self.bar.display = not job.done
+
+
+class DownloadMonitor(VerticalScroll):
+    DEFAULT_CSS = """
+    DownloadMonitor { height: auto; max-height: 7; }
+    DownloadsScreen DownloadMonitor { height: 1fr; max-height: 100%; }
+    """
+
+    def __init__(
+        self, jobs: list[MediaDownload], *, recent: bool = False
+    ) -> None:
+        super().__init__()
+        self.jobs = jobs
+        self.recent = recent
+        self.rows: dict[int, DownloadRow] = {}
+        self.empty_label = Static("No downloads yet", id="downloads-empty")
+        self.display = recent or any(not job.done for job in jobs)
+
+    def compose(self) -> ComposeResult:
+        yield self.empty_label
+
+    async def on_mount(self) -> None:
+        await self.update_jobs()
+        self.set_interval(0.2, self.update_jobs)
+
+    async def update_jobs(self) -> None:
+        jobs = {
+            id(job): job for job in self.jobs if self.recent or not job.done
+        }
+        self.display = self.recent or bool(jobs)
+        self.empty_label.display = not jobs
+        for key in self.rows.keys() - jobs.keys():
+            await self.rows.pop(key).remove()
+        for key, job in jobs.items():
+            if key not in self.rows:
+                self.rows[key] = DownloadRow(job)
+                await self.mount(self.rows[key])
+            self.rows[key].update_progress()
+
+
+class DownloadsScreen(ModalScreen[None]):
+    DEFAULT_CSS = """
+    DownloadsScreen { align: center middle; }
+    #downloads-panel {
+        width: 100%; height: 100%; max-width: 100; max-height: 60;
+        padding: 1 2; border: thick $background 80%; background: $surface;
+    }
+    """
+    BINDINGS: ClassVar = [Binding("escape,space", "close", "Close")]
+
+    def __init__(self, jobs: list[MediaDownload]) -> None:
+        super().__init__()
+        self.jobs = jobs
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="downloads-panel"):
+            yield Label("Media downloads")
+            yield DownloadMonitor(self.jobs, recent=True)
+            yield Footer()
+
+    def action_close(self) -> None:
+        self.dismiss()
 
 
 class MediaModalScreen(ModalScreen[None]):
@@ -44,10 +168,12 @@ class MediaModalScreen(ModalScreen[None]):
         url: str,
         service: MediaService,
         jobs: list[MediaDownload],
-        start_download: Callable[[str, DownloadSelection], MediaDownload],
+        start_download: Callable[[str, DownloadSelection, str], MediaDownload],
     ) -> None:
         super().__init__()
         self.url = url
+        self.collection_url = url if is_media_collection(url) else None
+        self._titles: dict[str, CollectionVideo] = {}
         self.service = service
         self.jobs = jobs
         self.start_download = start_download
@@ -58,10 +184,19 @@ class MediaModalScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="media-panel"):
             with VerticalScroll(id="media-form"):
+                if self.collection_url:
+                    yield Label("Collection · Choose a title or episode")
+                    yield Select[str](
+                        [("Loading collection…", self.collection_url)],
+                        allow_blank=False,
+                        disabled=True,
+                        type_to_search=False,
+                        id="media-collection",
+                    )
                 yield Static("Loading media…", id="media-title", markup=False)
                 yield Static(self.url, id="media-url", markup=False)
                 yield Static(
-                    f"Download to: {self.service.config.download_dir}",
+                    f"Download to: {self.service.download_destination()}",
                     id="media-destination",
                     markup=False,
                 )
@@ -104,6 +239,7 @@ class MediaModalScreen(ModalScreen[None]):
                     markup=False,
                 )
             yield Static("", id="media-progress", markup=False)
+            yield DownloadMonitor(self.jobs)
             yield Footer(id="media-footer")
 
     def on_mount(self) -> None:
@@ -111,6 +247,14 @@ class MediaModalScreen(ModalScreen[None]):
         self._load()
 
     def _load(self, *, force: bool = False) -> None:
+        if self.collection_url and self.url == self.collection_url:
+            self.run_worker(
+                self._load_collection(self.collection_url),
+                group="media-collection",
+                exclusive=True,
+                exit_on_error=False,
+            )
+            return
         self.run_worker(
             self.load_formats(force=force),
             group="media-discovery",
@@ -118,10 +262,61 @@ class MediaModalScreen(ModalScreen[None]):
             exit_on_error=False,
         )
 
+    async def _load_collection(self, url: str) -> None:
+        status = self.query_one("#media-cache", Static)
+        status.update("Loading collection…")
+        try:
+            videos = await discover_collection(url, self.service)
+        except Exception as exc:
+            status.update(f"Could not load collection: {exc} · r to retry")
+            return
+        self._titles = {video.url: video for video in videos}
+        selector = self.query_one("#media-collection", Select)
+        selector.set_options([(Text(v.title), v.url) for v in videos])
+        selector.disabled = False
+        self._choose_title(videos[0].url)
+        selector.focus()
+
+    @on(Select.Changed, "#media-collection")
+    def _collection_changed(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str) and event.value == event.select.value:
+            self._choose_title(event.value)
+
+    def _choose_title(self, url: str) -> None:
+        if url == self.url or url not in self._titles:
+            return
+        self.url = url
+        self.info = None
+        self._selection_error = None
+        item = self._titles[url]
+        self.query_one("#media-url", Static).update(url)
+        self.query_one("#media-title", Static).update(item.title)
+        destination = self.service.download_destination(item.episode)
+        self.query_one("#media-destination", Static).update(
+            f"Download to: {destination}"
+        )
+        self.query_one("#media-cache", Static).update("Discovering formats…")
+        video = self.query_one("#media-video", Select)
+        video.disabled = True
+        video.set_options([("No video (audio / subtitles only)", "none")])
+        audio = self.query_one("#media-audio", Select)
+        audio.disabled = True
+        audio.set_options(
+            [("Automatic matching audio", "auto"), ("No audio", "none")]
+        )
+        subtitles = self.query_one("#media-subtitles", SelectionList)
+        subtitles.disabled = True
+        subtitles.clear_options()
+        self.update_progress()
+        self._load()
+
     async def load_formats(self, *, force: bool = False) -> None:
+        url = self.url
         status = self.query_one("#media-cache", Static)
         if not force:
-            cached = await asyncio.to_thread(self.service.cached, self.url)
+            cached = await asyncio.to_thread(self.service.cached, url)
+            if url != self.url:
+                return
             if cached:
                 self.apply_info(cached)
                 age = max(0, int((time.time() - cached.fetched_at) / 60))
@@ -132,7 +327,9 @@ class MediaModalScreen(ModalScreen[None]):
         else:
             status.update("Refreshing formats…")
         try:
-            info = await self.service.discover(self.url, force=force)
+            info = await self.service.discover(url, force=force)
+            if url != self.url:
+                return
             if self.apply_info(info, preserve=not force):
                 status.update("Formats updated just now · r to refresh")
             else:
@@ -141,6 +338,8 @@ class MediaModalScreen(ModalScreen[None]):
                     "your current selection has been kept."
                 )
         except Exception as exc:
+            if url != self.url:
+                return
             prefix = (
                 "Refresh failed; cached choices retained"
                 if self.info
@@ -250,7 +449,9 @@ class MediaModalScreen(ModalScreen[None]):
             return
         video = self.query_one("#media-video", Select).value
         audio = self.query_one("#media-audio", Select).value
+        item = self._titles.get(self.url)
         selection = DownloadSelection(
+            episode=item.episode if item else None,
             video=str(video)[2:] if str(video).startswith("f:") else None,
             audio=str(audio)[2:]
             if str(audio).startswith("f:")
@@ -266,7 +467,7 @@ class MediaModalScreen(ModalScreen[None]):
             self.update_progress()
             return
         self._selection_error = None
-        self.start_download(self.url, selection)
+        self.start_download(self.url, selection, self.info.title)
         self.update_progress()
 
     def action_refresh(self) -> None:

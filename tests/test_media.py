@@ -12,6 +12,7 @@ from kiosque.core.config import MediaConfig
 from kiosque.core.media import (
     DownloadCancelled,
     DownloadSelection,
+    EpisodeName,
     MediaError,
     MediaService,
     has_media_extractor,
@@ -91,6 +92,42 @@ def service(tmp_path):
         MediaConfig(download_dir=tmp_path / "downloads"),
         cache_dir=tmp_path / "cache",
     )
+
+
+def test_episode_destinations_keep_series_titles_in_one_directory(service):
+    miniseries = EpisodeName(series="Eldorado", number=1)
+    assert service.download_destination(miniseries).parts[-2:] == (
+        "Eldorado",
+        "Saison 01",
+    )
+    episode = EpisodeName(series="../Émission/Live", season=3, number=2)
+    parts = (
+        service.download_destination(episode)
+        .relative_to(service.config.download_dir)
+        .parts
+    )
+    assert len(parts) == 2 and parts[0] not in {".", ".."}
+    assert parts[1] == "Saison 03"
+
+
+def test_episode_download_refuses_a_series_directory_link_outside_base(
+    service, raw, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(service, "_extract", lambda _: raw)
+    episode = EpisodeName(series="Series", season=1, number=1)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    root = service.download_destination()
+    root.mkdir()
+    (root / "Series").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(MediaError, match="outside the download directory"):
+        service.download(
+            URL,
+            DownloadSelection(video="combined", episode=episode),
+            threading.Event(),
+            lambda _: None,
+        )
+    assert not list(outside.iterdir())
 
 
 def test_normalize_excludes_non_media_and_credentials(raw):
@@ -311,7 +348,28 @@ def test_download_refreshes_and_preserves_all_subtitle_variants(
     ]
     assert calls[-1]["writeautomaticsub"]
     assert not calls[-1]["writesubtitles"]
-    assert len({call["outtmpl"] for call in calls}) == 4
+    assert [call["outtmpl"] for call in calls] == [
+        "%(kiosque_title)s.%(ext)s",
+        "%(kiosque_title)s.%(ext)s",
+        "%(kiosque_title)s.%(ext)s",
+        "%(kiosque_title)s.auto.%(ext)s",
+    ]
+
+
+def test_reserve_clean_output_names_without_colliding(service):
+    root = service.download_destination()
+    root.mkdir()
+    (root / "example.MKV").write_bytes(b"existing video")
+    with service._reserve_output(root, "Example", None) as first:
+        assert first == "Example (2)"
+        with service._reserve_output(root, "Example", None) as second:
+            assert second == "Example (3)"
+    with service._reserve_output(root, "Example", [".fr.vtt"]) as sidecar:
+        assert sidecar == "Example"
+    (root / "Example.fr.vtt").touch()
+    with service._reserve_output(root, "Example", [".fr.vtt"]) as sidecar:
+        assert sidecar == "Example (2)"
+    assert (root / "example.MKV").read_bytes() == b"existing video"
 
 
 def test_cancel_download_before_extraction(service, monkeypatch):

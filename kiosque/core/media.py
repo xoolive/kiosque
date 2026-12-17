@@ -12,16 +12,21 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import lru_cache
+from itertools import count
 from pathlib import Path
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import urlsplit
 
 from appdirs import user_cache_dir
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, PositiveInt, ValidationError
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor import gen_extractor_classes
+from yt_dlp.utils import sanitize_filename
 from yt_dlp.version import __version__ as ytdlp_version
 
 from kiosque.core.config import MediaConfig
@@ -29,6 +34,26 @@ from kiosque.core.config import MediaConfig
 logger = logging.getLogger(__name__)
 CACHE_SCHEMA = 1
 CACHE_LIMIT = 128
+_OUTPUT_TEMPLATE = "%(kiosque_title)s.%(ext)s"
+
+
+def _filename_component(value: str, fallback: str) -> str:
+    name = sanitize_filename(value.strip(), is_id=False)
+    name = name.encode("utf-8", errors="replace")[:160].decode(
+        "utf-8", errors="ignore"
+    )
+    name = name.strip(" .") or fallback
+    if re.fullmatch(
+        r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]",
+        name.split(".", 1)[0],
+        re.IGNORECASE,
+    ):
+        name = "_" + name
+    return name
+
+
+def _name_key(name: str) -> str:
+    return normalize("NFC", name).casefold()
 
 
 class MediaError(Exception):
@@ -37,6 +62,12 @@ class MediaError(Exception):
 
 class DownloadCancelled(MediaError):
     """A cooperatively cancelled download."""
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    message: str
+    percent: float | None = None  # Percentage of the current file, if known.
 
 
 class MediaFormat(BaseModel):
@@ -86,6 +117,11 @@ class SubtitleTrack(BaseModel):
         return f"{source}:{self.language}:{self.ext}"
 
     @property
+    def filename_suffix(self) -> str:
+        source = ".auto" if self.automatic else ""
+        return f"{source}.{self.language}.{self.ext}"
+
+    @property
     def label(self) -> str:
         kind = "automatic" if self.automatic else "subtitles"
         return f"{self.language} · {self.ext} · {kind} {self.name}".strip()
@@ -101,10 +137,37 @@ class MediaInfo(BaseModel):
     fetched_at: float = Field(default_factory=time.time, allow_inf_nan=False)
 
 
+class EpisodeName(BaseModel):
+    series: str
+    number: PositiveInt
+    season: PositiveInt | None = None
+    title: str = ""
+
+    @property
+    def filename_title(self) -> str:
+        prefix = f"S{self.season:02d}" if self.season is not None else ""
+        code = f"{prefix}E{self.number:02d}"
+        return " ".join(
+            part for part in (self.series, code, self.title) if part
+        )
+
+    @property
+    def directory(self) -> Path:
+        name = _filename_component(self.series, "Series")
+        return Path(name) / f"Saison {self.season or 1:02d}"
+
+
+@dataclass(frozen=True)
+class FlatPlaylist:
+    title: str
+    entries: list[dict[str, Any]]
+
+
 class DownloadSelection(BaseModel):
     video: str | None = None
     audio: str | None = "auto"
     subtitles: list[str] = Field(default_factory=list)
+    episode: EpisodeName | None = None
 
 
 class _QuietLogger:
@@ -224,6 +287,8 @@ class MediaService:
         self._memory: dict[str, MediaInfo] = {}
         self._pending: dict[str, asyncio.Task[MediaInfo]] = {}
         self._lock = threading.RLock()
+        self._output_lock = threading.Lock()
+        self._active_names: set[tuple[Path, str]] = set()
 
     def _key(self, url: str) -> str:
         # The digest scopes the cache to the effective network context without
@@ -296,14 +361,30 @@ class MediaService:
             options["proxy"] = self.proxy
         return options
 
-    def _extract(self, url: str) -> dict[str, Any]:
+    def _extract(self, url: str, *, playlist_limit: int = 1) -> dict[str, Any]:
         if urlsplit(url).scheme not in {"http", "https"}:
             raise MediaError("Only HTTP(S) media URLs are supported.")
-        with YoutubeDL(self._options()) as ydl:
+        options = self._options() | {"playlistend": playlist_limit}
+        with YoutubeDL(options) as ydl:
             raw = ydl.extract_info(url, download=False)
         if raw is None:
             raise MediaError("No media information returned.")
         return raw
+
+    async def list_playlist(self, url: str, *, limit: int) -> FlatPlaylist:
+        """List playback links without resolving formats or downloading."""
+        raw = await asyncio.to_thread(
+            self._extract, url, playlist_limit=limit + 1
+        )
+        entries = raw.get("entries")
+        if raw.get("_type") != "playlist" or not isinstance(entries, list):
+            raise MediaError("This page did not return an episode list.")
+        if len(entries) > limit:
+            raise MediaError(f"This collection has more than {limit} entries.")
+        return FlatPlaylist(
+            title=str(raw.get("title") or ""),
+            entries=[entry for entry in entries if isinstance(entry, dict)],
+        )
 
     def _discover(self, url: str) -> MediaInfo:
         info = normalize_info(self._extract(url))
@@ -329,12 +410,51 @@ class MediaService:
             task.add_done_callback(done)
         return await asyncio.shield(self._pending[key])
 
+    def download_destination(self, episode: EpisodeName | None = None) -> Path:
+        base = self.config.download_dir.expanduser()
+        return base / episode.directory if episode else base
+
+    @contextmanager
+    def _reserve_output(
+        self, destination: Path, title: str, subtitle_suffixes: list[str] | None
+    ) -> Generator[str, None, None]:
+        """Reserve a shared stem for the main file and all selected sidecars."""
+        base = _filename_component(title, "Untitled")
+        with self._output_lock:
+            existing = {_name_key(path.name) for path in destination.iterdir()}
+            for index in count(1):
+                stem = base if index == 1 else f"{base} ({index})"
+                key = _name_key(stem)
+                reservation = (destination, key)
+                if reservation in self._active_names:
+                    continue
+                if subtitle_suffixes is None:
+                    targets = (key,)
+                else:
+                    # Allow sidecars to accompany an existing movie.
+                    targets = tuple(
+                        key + _name_key(suffix) for suffix in subtitle_suffixes
+                    )
+                if any(
+                    name == target or name.startswith(target + ".")
+                    for name in existing
+                    for target in targets
+                ):
+                    continue
+                self._active_names.add(reservation)
+                break
+        try:
+            yield stem
+        finally:
+            with self._output_lock:
+                self._active_names.remove(reservation)
+
     def download(
         self,
         url: str,
         selection: DownloadSelection,
         cancel: threading.Event,
-        progress: Callable[[str], None],
+        progress: Callable[[DownloadProgress], None],
     ) -> Path:
         """Refresh signed URLs, validate exact selections, then download.
 
@@ -355,24 +475,45 @@ class MediaService:
                 )
                 downloaded = data.get("downloaded_bytes", 0)
                 percent = (
-                    f"{downloaded / total:.0%}"
-                    if total
-                    else f"{downloaded / 1024**2:.1f}MiB"
+                    min(100.0, downloaded / total * 100) if total else None
                 )
-                progress(f"Downloading {percent}")
+                size = (
+                    f"{percent:.0f}%"
+                    if percent is not None
+                    else f"{downloaded / 1024**2:.1f} MiB"
+                )
+                progress(DownloadProgress(f"Downloading {size}", percent))
             elif status == "finished":
-                progress("Processing downloaded files…")
+                progress(DownloadProgress("Processing downloaded files…"))
             else:
-                progress("Merging / processing…")
+                progress(DownloadProgress("Merging / processing…"))
 
         check_cancel()
-        progress("Refreshing download URLs…")
+        progress(DownloadProgress("Refreshing download URLs…"))
         raw = self._extract(url)
         check_cancel()
         info = normalize_info(raw)
         self._store(url, info)
         options = self.download_options(info, selection)
-        destination = self.config.download_dir.expanduser().resolve()
+        title = (
+            selection.episode.filename_title
+            if selection.episode
+            else info.title
+        )
+        tracks = {track.key: track for track in info.subtitles}
+        subtitles = [tracks[key] for key in selection.subtitles]
+        suffixes = (
+            [track.filename_suffix for track in subtitles]
+            if options["skip_download"]
+            else None
+        )
+        destination = self.download_destination(selection.episode).resolve()
+        if not destination.is_relative_to(
+            self.download_destination().resolve()
+        ):
+            raise MediaError(
+                "The episode folder is outside the download directory."
+            )
         destination.mkdir(parents=True, exist_ok=True)
         options.update(self._options())
         options.update(
@@ -386,33 +527,32 @@ class MediaService:
         # Use fresh raw metadata rather than extracting a second time. It stays
         # in memory and is never written into the display cache.
         try:
-            if not options["skip_download"]:
-                # yt-dlp mutates its options in place, including outtmpl.
-                with YoutubeDL(copy.deepcopy(options)) as ydl:
-                    ydl.process_ie_result(copy.deepcopy(raw), download=True)
-            tracks = {track.key: track for track in info.subtitles}
-            for key in selection.subtitles:
+            with self._reserve_output(destination, title, suffixes) as stem:
+                raw = {**raw, "kiosque_title": stem}
+                if not options["skip_download"]:
+                    # yt-dlp mutates its options in place, including outtmpl.
+                    with YoutubeDL(copy.deepcopy(options)) as ydl:
+                        ydl.process_ie_result(copy.deepcopy(raw), download=True)
+                for track in subtitles:
+                    check_cancel()
+                    progress(DownloadProgress(f"Downloading {track.label}…"))
+                    subtitle_options = copy.deepcopy(options)
+                    subtitle_options.update(
+                        {
+                            "skip_download": True,
+                            "writesubtitles": not track.automatic,
+                            "writeautomaticsub": track.automatic,
+                            "subtitleslangs": [re.escape(track.language)],
+                            "subtitlesformat": track.ext,
+                            "outtmpl": "%(kiosque_title)s.auto.%(ext)s"
+                            if track.automatic
+                            else _OUTPUT_TEMPLATE,
+                            "postprocessors": [],
+                        }
+                    )
+                    with YoutubeDL(subtitle_options) as ydl:
+                        ydl.process_ie_result(copy.deepcopy(raw), download=True)
                 check_cancel()
-                track = tracks[key]
-                progress(f"Downloading {track.label}…")
-                subtitle_options = copy.deepcopy(options)
-                track_id = hashlib.sha256(key.encode()).hexdigest()[:10]
-                subtitle_options.update(
-                    {
-                        "skip_download": True,
-                        "writesubtitles": not track.automatic,
-                        "writeautomaticsub": track.automatic,
-                        "subtitleslangs": [re.escape(track.language)],
-                        "subtitlesformat": track.ext,
-                        "outtmpl": options["outtmpl"].replace(
-                            "].%(ext)s", f"] [sub-{track_id}].%(ext)s"
-                        ),
-                        "postprocessors": [],
-                    }
-                )
-                with YoutubeDL(subtitle_options) as ydl:
-                    ydl.process_ie_result(copy.deepcopy(raw), download=True)
-            check_cancel()
         except Exception as exc:
             if cancel.is_set():
                 raise DownloadCancelled("Download cancelled") from exc
@@ -523,8 +663,5 @@ class MediaService:
             options["format"] = "+".join(formats)
             if len(formats) > 1:
                 options["merge_output_format"] = "mkv"
-        # Subtitle choices should not duplicate an otherwise identical video.
-        identity = f"{formats!r}:{bool(video)}"
-        fingerprint = hashlib.sha256(identity.encode()).hexdigest()[:10]
-        options["outtmpl"] = f"%(title).160B [%(id)s] [{fingerprint}].%(ext)s"
+        options["outtmpl"] = _OUTPUT_TEMPLATE
         return options
