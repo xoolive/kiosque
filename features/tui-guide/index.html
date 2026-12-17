@@ -2872,7 +2872,8 @@
 </tbody>
 </table>
 <h3 id="known-issue">Known Issue<a class="headerlink" href="#known-issue" title="Permanent link">&para;</a></h3>
-<p><strong>Link Navigation Error</strong>: Clicking links in preview modals opens them in the browser correctly, but also triggers a <code>FileNotFoundError</code> due to Textual framework trying to navigate to the URL as a local file. This is a Textual bug, not a Kiosque issue. The link still opens correctly - just ignore the error message.</p>
+<p>Raindrop bookmarks appear page by page, newest first. You can open or search the
+first page while the remaining pages are loading.</p>
 <h2 id="media-previews-and-downloads">Media Previews and Downloads<a class="headerlink" href="#media-previews-and-downloads" title="Permanent link">&para;</a></h2>
 <p>Press <code>Space</code> on a YouTube, ARTE or other dedicated video bookmark to open
 its format picker. For X/Twitter and public Bluesky posts, <code>Space</code> opens the
@@ -2892,6 +2893,18 @@ collection. Opening a link alone does not change the bookmark.</p>
 media picker. Press <code>m</code> on any Raindrop entry to explicitly search for media,
 including videos in social posts, articles or pages without a dedicated yt-dlp
 extractor. Discovery uses the <strong>yt-dlp Python library</strong>, not a command-line wrapper.</p>
+<p>For a France TV bookmark with <code>/collection/</code> in its URL, <code>Space</code> or <code>m</code> opens the
+format picker with a title selector at the top. Choose an individual title and
+its tracks, then start the download. You can immediately choose another title
+and start another download; the collection is not downloaded as a single playlist.
+The selector lists the playback cards found on the public collection page.
+ARTE collection URLs containing <code>/videos/RC-…/</code> use the same selector. It lists
+individual episodes across the available seasons; formats are fetched only for
+the selected episode. When the catalogue provides episode numbers, files start
+with the series title and <code>S01E01</code> (or <code>E01</code> for a single-season series), followed
+by the episode title if available. Video, audio and subtitle files share this
+prefix and are saved together under <code>Series title/Saison 01</code>, or the appropriate
+season number. Films and unnumbered titles stay in the configured download folder.</p>
 <p>Choose a video/version, audio track and any subtitle languages/formats. Labels
 include the format ID, codecs, quality, language, version notes and file size when
 available. ARTE's original, dubbed and accessibility version notes are preserved.
@@ -2905,10 +2918,16 @@ control.</p>
 <code>Ctrl+s</code> downloads, <code>r</code> refreshes formats, <code>x</code> cancels the current job and <code>Space</code>
 closes the preview. Unavailable actions remain visible but dimmed.</p>
 <p>Click <strong>Download</strong> in the footer or press <code>Ctrl+s</code>. Separate tracks merge into MKV without
-re-encoding, and subtitles are saved as separate sidecar files. Different media
-versions and subtitle variants receive distinct filenames. Closing the picker
-with <code>Space</code>, <code>Escape</code> or <strong>Close</strong> leaves downloads running; reopen it to see progress or
-click <strong>Cancel job</strong>. Quitting Kiosque requests cancellation of active jobs.
+re-encoding, and subtitles are saved as separate sidecar files. For example,
+<code>Chinatown.mkv</code> and <code>Chinatown.fr.vtt</code> share a name that players can match.
+Automatic captions include <code>.auto</code>; a name collision adds <code>(2)</code>, <code>(3)</code>, and so on
+without overwriting an existing file. Up to three downloads
+run in parallel; further jobs wait for a slot. The picker shows a progress bar
+for each active job. Percentages apply to the current file, not the entire job;
+when a size is unknown, the bar is indeterminate. Press <code>D</code> from the main screen
+for current and recent downloads. Closing the picker leaves jobs running. To
+cancel a job, reopen its picker or select its title in the collection and press
+<code>x</code>. Quitting Kiosque requests cancellation of active jobs.
 Cancellation is cooperative: network extraction or an ffmpeg operation already
 running may take time to reach its next cancellation checkpoint.</p>
 <h3 id="format-cache">Format Cache<a class="headerlink" href="#format-cache" title="Permanent link">&para;</a></h3>
