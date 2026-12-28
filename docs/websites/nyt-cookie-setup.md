@@ -2,7 +2,22 @@
 
 The New York Times uses CAPTCHA-protected login, making automated authentication difficult. Instead, we use **cookie-based authentication** where you extract your session cookie from your browser after logging in manually.
 
-## Quick Setup (5 minutes)
+## Use your local Firefox session
+
+If `NYT-S` alone returns HTTP 403, you can opt in to using the local Firefox session for NYT articles:
+
+1. Sign in to NYT in a regular Firefox window (not a container or private window).
+2. In Firefox, open `about:profiles` and copy the **Root Directory** of the profile in use.
+3. Set `firefox_profile` in the NYT section of `kiosque.conf` and restart Kiosque:
+
+```ini
+[https://www.nytimes.com/]
+firefox_profile = /absolute/path/to/your/firefox/profile
+```
+
+Kiosque reads the matching NYT cookies from that profile when it loads an article. It does not save their values in its configuration or send them to redirects. This setting takes precedence over `cookie_nyt_s`; remove `firefox_profile` to use the manual cookie again. If Firefox uses a different language, optionally set `firefox_accept_language` (for example, `fr-FR,fr;q=0.8`).
+
+## Manual cookie setup (5 minutes)
 
 ### Step 1: Log in to NYT
 
@@ -52,7 +67,7 @@ code ~/.config/kiosque/kiosque.conf
 Add or update the NYT section:
 
 ```ini
-[https://www.nytimes.com]
+[https://www.nytimes.com/]
 cookie_nyt_s = YOUR_COOKIE_VALUE_HERE
 ```
 
@@ -90,11 +105,7 @@ NYT cookies typically last several months, but they do expire. When this happens
 
 ### "Getting 403 errors"
 
-This means:
-
-- Cookie is invalid or expired
-- Cookie wasn't set correctly in config
-- Try clearing kiosque cache and getting a fresh cookie
+Confirm the article opens in Firefox while signed in. If the manually configured cookie is current and Kiosque still receives a 403, try the Firefox profile setup above.
 
 ## Security Notes
 

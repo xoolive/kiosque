@@ -1,6 +1,7 @@
 """New York Times website scraper.
 
-Authentication uses cookie-based auth due to NYT's anti-bot protection.
+Article requests can use an explicitly configured local Firefox profile
+or a manually supplied NYT-S cookie.
 
 To authenticate:
 1. Log in to nytimes.com in your browser
@@ -8,7 +9,7 @@ To authenticate:
 3. Find the 'NYT-S' cookie value
 4. Add to your config file:
 
-[https://www.nytimes.com]
+[https://www.nytimes.com/]
 cookie_nyt_s = your_cookie_value_here
 
 The cookie typically lasts for several months.
@@ -23,6 +24,7 @@ from bs4 import BeautifulSoup
 
 from ..core.client import client
 from ..core.website import Website
+from ._nyt_firefox import fetch_article
 
 
 class NewYorkTimes(Website):
@@ -63,7 +65,7 @@ class NewYorkTimes(Website):
         logging.warning("3. Find the 'NYT-S' cookie and copy its value")
         logging.warning("4. Add to ~/.config/kiosque/kiosque.conf:")
         logging.warning("")
-        logging.warning("   [https://www.nytimes.com]")
+        logging.warning("   [https://www.nytimes.com/]")
         logging.warning("   cookie_nyt_s = <paste_cookie_value_here>")
         logging.warning("")
         logging.warning(
@@ -72,6 +74,17 @@ class NewYorkTimes(Website):
         logging.warning("=" * 60)
 
         return None
+
+    @lru_cache()
+    def bs4(self, url: str) -> BeautifulSoup:
+        settings = self.credentials or {}
+        if profile := settings.get("firefox_profile"):
+            return fetch_article(
+                self.url_translation.get(url, url),
+                profile,
+                settings.get("firefox_accept_language", "en-US,en;q=0.5"),
+            )
+        return super().bs4(url)
 
     def author(self, url: str):
         e = self.bs4(url)
