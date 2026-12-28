@@ -821,29 +821,32 @@ def test_unsupported_preview_does_not_open_media_picker(service, monkeypatch):
     asyncio.run(run())
 
 
-def test_article_preview_preserved_and_explicit_media_action(
+def test_nyt_article_space_reads_text_and_m_looks_for_media(
     service, monkeypatch
 ):
-    website = MagicMock()
-    website.full_text.return_value = "# An article"
+    url = "https://www.nytimes.com/2026/12/19/opinion/example.html"
+    full_text = MagicMock(return_value="# An article")
     monkeypatch.setattr(
-        "kiosque.tui.raindrop.Website.instance", lambda _: website
+        "kiosque.website.nytimes.NewYorkTimes.full_text", full_text
     )
+    discover = AsyncMock(side_effect=ValueError("No embedded video"))
+    monkeypatch.setattr(service, "discover", discover)
     app = make_app(service)
 
     async def run():
         async with app.run_test(size=(120, 45)) as pilot:
-            entry = bookmark("https://example.org/article")
+            entry = bookmark(url)
             await app.query_one(VerticalScroll).mount(entry)
             entry.focus()
             await pilot.press("space")
             await pilot.pause()
             assert isinstance(app.screen, MarkdownModalScreen)
-            await pilot.press("space")
-            entry.url = URL
-            entry.focus()
-            await pilot.press("m")
+            assert app.screen.content == "# An article"
+            full_text.assert_called_once_with(url)
+            discover.assert_not_awaited()
+            await pilot.press("space", "m")
             await pilot.pause()
             assert isinstance(app.screen, MediaModalScreen)
+            discover.assert_awaited_once_with(url, force=False)
 
     asyncio.run(run())

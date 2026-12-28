@@ -397,5 +397,8 @@ def test_extractor_routing():
     assert has_media_extractor(
         "https://www.arte.tv/fr/videos/109067-000-A/example/"
     )
+    assert has_media_extractor(
+        "https://www.nytimes.com/video/opinion/100000000000001/example.html"
+    )
     assert not has_media_extractor("https://example.org/article")
     assert not has_media_extractor("file:///tmp/movie.mp4")

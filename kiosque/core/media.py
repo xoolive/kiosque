@@ -189,11 +189,14 @@ def _extractors() -> tuple[Any, ...]:
 
 
 def has_media_extractor(url: str) -> bool:
-    """A cheap routing hint, never a guarantee of availability."""
+    """Whether the URL should open the media picker by default."""
     if urlsplit(url).scheme not in {"http", "https"}:
         return False
+    # NYTimesArticle matches written articles even without embedded media.
+    # Explicit media discovery still uses all yt-dlp extractors.
     return any(
-        ie.IE_NAME != "generic" and ie.suitable(url) for ie in _extractors()
+        ie.IE_NAME not in {"generic", "NYTimesArticle"} and ie.suitable(url)
+        for ie in _extractors()
     )
 
 
