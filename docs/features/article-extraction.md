@@ -181,7 +181,9 @@ not read your regular browser profile or cache the password. Both Firefox and
 the HTTP download honor `[proxy]`. A rejected cached session triggers one fresh
 sign-in; if the publisher refuses that login, the command fails without waiting
 for user input. `kiosque courrier --resolve` checks the latest PDF without saving
-it. Older issues are available in the [magazine archive](https://www.courrierinternational.com/magazine).
+it. Combined issues are saved as one PDF with every issue number in its name
+(e.g. `h1885-1886-1887.pdf`). Older issues are available in the
+[magazine archive](https://www.courrierinternational.com/magazine).
 
 Python API:
 

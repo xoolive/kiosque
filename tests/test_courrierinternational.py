@@ -39,8 +39,19 @@ def test_login_rejection(method, status, error, message):
     assert not site.connected
 
 
+@pytest.mark.parametrize(
+    ("slug", "archive_issue", "filename"),
+    [
+        ("1883", "1883", "h1883.pdf"),
+        ("1885-86-87", "1885", "h1885-1886-1887.pdf"),
+        ("1885-1886", "1885", "h1885-1886.pdf"),
+        ("1899-00-01", "1899", "h1899-1900-1901.pdf"),
+    ],
+)
 @pytest.mark.parametrize("privacy", [None, "exempt"])
-def test_uses_login_response_cookies_for_pdf(tmp_path, monkeypatch, privacy):
+def test_uses_login_response_cookies_for_pdf(
+    tmp_path, monkeypatch, privacy, slug, archive_issue, filename
+):
     site = CourrierInternational()
     site.credentials = {"username": "reader@example.test", "password": "test"}
     if privacy:
@@ -55,8 +66,10 @@ def test_uses_login_response_cookies_for_pdf(tmp_path, monkeypatch, privacy):
             yield b"%PDF-1.4\n%%EOF"
 
     cover = (
-        '<section class="hebdo-section"><a href="/magazine/2026/1883-magazine">'
+        '<section class="hebdo-section">'
+        f'<a href="/magazine/2026/{slug}-magazine">'
     )
+    pdf_url = f"https://{PDF_HOST}/archives/h{archive_issue}"
 
     def publisher(request):
         requests.append((request.method, str(request.url)))
@@ -87,7 +100,7 @@ def test_uses_login_response_cookies_for_pdf(tmp_path, monkeypatch, privacy):
             )
         if str(request.url) == site.base_url:
             return httpx.Response(200, text=cover)
-        assert str(request.url) == f"https://{PDF_HOST}/archives/h1883"
+        assert str(request.url) == pdf_url
         assert request.headers["cookie"] == "lmd_a_s=test"
         return httpx.Response(
             200, headers={"Content-Type": "application/pdf"}, stream=PDFBody()
@@ -98,32 +111,41 @@ def test_uses_login_response_cookies_for_pdf(tmp_path, monkeypatch, privacy):
         patch("kiosque.core.client.client", shared),
         patch("kiosque.website.courrierinternational.client", shared),
     ):
-        assert site.resolve_latest_issue() == "h1883.pdf"
+        assert site.resolve_latest_issue() == filename
         assert not body_reads
         monkeypatch.chdir(tmp_path)
         site.save_latest_issue()
 
-    assert (tmp_path / "h1883.pdf").read_bytes() == b"%PDF-1.4\n%%EOF"
+    assert (tmp_path / filename).read_bytes() == b"%PDF-1.4\n%%EOF"
     assert body_reads == [True]
     assert requests == [
         ("GET", site.login_url),
         ("POST", site.login_url),
         ("GET", site.base_url),
-        ("GET", f"https://{PDF_HOST}/archives/h1883"),
-        ("GET", f"https://{PDF_HOST}/archives/h1883"),
+        ("GET", pdf_url),
+        ("GET", pdf_url),
     ]
 
 
-def test_renew_rejected_pdf_session_once(tmp_path):
+def test_renew_rejected_pdf_session_once(tmp_path, monkeypatch):
     path = tmp_path / "private" / "account.json"
     expires = time.time() + 300
     write_session(path, {"lmd_a_s": "old"}, expires)
     site = CourrierInternational()
     site.credentials = {"username": "reader", "pdf_login": "firefox"}
-    url = f"https://{PDF_HOST}/archives/h1883"
+    url = f"https://{PDF_HOST}/archives/h1885"
+    filename = "h1885-1886-1887.pdf"
     calls = []
 
     def publisher(request):
+        if str(request.url) == site.base_url:
+            return httpx.Response(
+                200,
+                text=(
+                    '<section class="hebdo-section">'
+                    '<a href="/magazine/2026/1885-86-87-magazine">'
+                ),
+            )
         assert str(request.url) == url
         calls.append(request.headers["Cookie"])
         if calls[-1] == "lmd_a_s=old":
@@ -136,7 +158,6 @@ def test_renew_rejected_pdf_session_once(tmp_path):
 
     module = "kiosque.website.courrierinternational"
     with (
-        patch.object(site, "latest_issue_url", return_value=url),
         patch(module + ".cache_path", return_value=path),
         patch(
             module + ".sign_in", return_value=({"lmd_a_s": "new"}, expires)
@@ -144,9 +165,11 @@ def test_renew_rejected_pdf_session_once(tmp_path):
         httpx.Client(transport=httpx.MockTransport(publisher)) as client,
         patch(module + ".client", client),
     ):
-        assert site.resolve_latest_issue() == "h1883.pdf"
-        assert site.get_latest_issue().content == b"%PDF-test"
+        assert site.resolve_latest_issue() == filename
+        monkeypatch.chdir(tmp_path)
+        site.save_latest_issue()
         login.assert_called_once()
+    assert (tmp_path / filename).read_bytes() == b"%PDF-test"
     assert calls == ["lmd_a_s=old", "lmd_a_s=new", "lmd_a_s=new"]
     assert read_session(path) == {"lmd_a_s": "new"}
     assert not path.stat().st_mode & 0o077
