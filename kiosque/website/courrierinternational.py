@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
-from pathlib import Path
 from typing import ClassVar
 from urllib.parse import urljoin, urlsplit
 
@@ -111,7 +110,7 @@ class CourrierInternational(Website):
         return response
 
     @lru_cache()
-    def latest_issue_url(self) -> str:
+    def _latest_issue_slug(self) -> str:
         response = client.get(self.base_url)
         response.raise_for_status()
         page = BeautifulSoup(response.content, features="lxml")
@@ -124,7 +123,7 @@ class CourrierInternational(Website):
 
         edition = urlsplit(urljoin(self.base_url, href))
         issue = re.fullmatch(
-            r"/magazine/[0-9]{4}/([0-9]+)-magazine", edition.path
+            r"/magazine/[0-9]{4}/([0-9]+(?:-[0-9]+)*)-magazine", edition.path
         )
         if (
             edition.scheme != "https"
@@ -134,7 +133,12 @@ class CourrierInternational(Website):
             raise ValueError(
                 "Courrier international: unexpected weekly issue URL."
             )
-        return f"https://{PDF_HOST}/archives/h{issue[1]}"
+        return issue[1]
+
+    def latest_issue_url(self) -> str:
+        # The publisher indexes a combined PDF by its first issue number.
+        first = self._latest_issue_slug().split("-", 1)[0]
+        return f"https://{PDF_HOST}/archives/h{first}"
 
     @staticmethod
     def _check_pdf_response(response: httpx.Response) -> None:
@@ -180,23 +184,28 @@ class CourrierInternational(Website):
                 return response
 
     def file_name(self, c: httpx.Response) -> str:
-        if self._firefox_pdf:
-            return Path(c.url.path).name
-        return super().file_name(c)
+        first, *suffixes = self._latest_issue_slug().split("-")
+        numbers = [first]
+        previous = int(first)
+        for suffix in suffixes:
+            number = int(suffix)
+            if len(suffix) < len(str(previous)):
+                # Expand abbreviated numbers, including a rollover (1899-00).
+                scale = 10 ** len(suffix)
+                number = previous + (number - previous) % scale
+            numbers.append(str(number))
+            previous = number
+        return "h" + "-".join(numbers) + ".pdf"
 
     def resolve_latest_issue(self) -> str:
         if self._firefox_pdf:
-            return (
-                Path(self._subscriber_pdf(download=False).url.path)
-                .with_suffix(".pdf")
-                .name
-            )
-        if not self.connected:
-            self.login()
-        url = self.latest_issue_url()
-        with client.stream("GET", url) as response:
-            self._check_pdf_response(response)
-            return Path(url).with_suffix(".pdf").name
+            response = self._subscriber_pdf(download=False)
+        else:
+            if not self.connected:
+                self.login()
+            with client.stream("GET", self.latest_issue_url()) as response:
+                self._check_pdf_response(response)
+        return self.file_name(response)
 
     def get_latest_issue(self) -> httpx.Response:
         if self._firefox_pdf:
