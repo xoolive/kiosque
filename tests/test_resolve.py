@@ -3,10 +3,12 @@
 from typing import ClassVar
 from unittest.mock import Mock, patch
 
+import pytest
 from click.testing import CliRunner
 
 import kiosque
 from kiosque.core.website import Website
+from kiosque.website.courrierinternational import CourrierInternational
 
 
 class ResolvableWebsite(Website):
@@ -37,27 +39,29 @@ def test_resolve_latest_issue_streams_headers_only():
     response.raise_for_status.assert_called_once_with()
 
 
-def test_cli_resolve_prints_filename(monkeypatch):
+@pytest.mark.parametrize(
+    ("alias", "settings"),
+    [("courrier", {}), ("weekly", {"alias": "news,weekly"})],
+)
+def test_cli_resolve_prints_filename(monkeypatch, alias, settings):
+    built_in_aliases = CourrierInternational.alias.copy()
+    monkeypatch.setattr(CourrierInternational, "alias", built_in_aliases.copy())
     monkeypatch.setattr(
         kiosque,
         "config_dict",
-        {"https://issues.example.com/": {"alias": "issues"}},
+        {CourrierInternational.base_url: settings},
     )
     monkeypatch.setattr(
-        kiosque.Website,
-        "instance",
-        Mock(return_value=ResolvableWebsite()),
-    )
-    monkeypatch.setattr(
-        ResolvableWebsite,
+        CourrierInternational,
         "resolve_latest_issue",
         Mock(return_value="h1234.pdf"),
     )
 
-    result = CliRunner().invoke(kiosque.main, ["issues", "--resolve"])
+    result = CliRunner().invoke(kiosque.main, [alias, "--resolve"])
 
     assert result.exit_code == 0
     assert result.output == "h1234.pdf\n"
+    assert CourrierInternational.alias == built_in_aliases
 
 
 def test_cli_resolve_requires_alias():

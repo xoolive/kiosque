@@ -129,12 +129,12 @@ def main(
 
         library[key] = website = Website.instance(key).__class__
 
+        for alias in website.alias:
+            library[alias] = website
+
         if "alias" in value:
             for alias in value["alias"].split(","):
                 logging.debug(f"Setting alias '{alias}' for {website}")
-                website.alias.append(alias)
-
-            for alias in website.alias:
                 library[alias] = website
 
     logging.debug(f"List of aliases: {library}")
